@@ -943,7 +943,12 @@ class DoTServer:
     def start_thread(self):
         """Start the DoT server in a daemon thread with its own event loop."""
         def _run():
-            asyncio.run(self._serve())
+            try:
+                asyncio.run(self._serve())
+            except asyncio.CancelledError:
+                pass  # normal on shutdown (stop() closes the server)
+            except Exception as exc:
+                logger.error(f"DoT server stopped: {exc}")
 
         self._thread = threading.Thread(target=_run, name='dot-server', daemon=True)
         self._thread.start()
