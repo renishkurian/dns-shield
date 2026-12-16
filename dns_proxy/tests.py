@@ -81,8 +81,7 @@ class CacheTests(unittest.TestCase):
         c = cache_mod.DNSCache(max_size=10)
         req = _q(); c.put(req, self._reply(req, ttl=60))
         key = c._make_key(req)
-        packed, stored_at, expiry = c._cache[key]
-        c._cache[key] = (packed, stored_at - 10, expiry)
+        c._cache[key].stored_at -= 10
         self.assertLessEqual(c.get(req).rr[0].ttl, 50)
 
     def test_do_bit_separates_entries(self):
@@ -179,3 +178,49 @@ class SuffixMatchTests(unittest.TestCase):
         self.assertEqual(Matcher._suffix_match('a.b.example.com', idx), 'example.com')
         self.assertEqual(Matcher._suffix_match('example.com', idx), 'example.com')
         self.assertIsNone(Matcher._suffix_match('notexample.com', idx))
+
+
+class WireFastPathTests(unittest.TestCase):
+    def test_key_matches_dnslib_and_ttl_aging(self):
+        from dns_proxy import wire
+        req = _q('Mixed.Example.ORG', 'AAAA', do=True)
+        q = wire.parse_query(req.pack())
+        self.assertIsNotNone(q)
+        c = cache_mod.DNSCache(max_size=10)
+        self.assertEqual((q.qname, q.qtype, q.qclass, q.do, None), c._make_key(req))
+        self.assertEqual(q.udp_size, 4096)
+
+        rep = req.reply()
+        rep.add_answer(dnslib.RR(req.q.qname, dnslib.QTYPE.AAAA, ttl=300, rdata=dnslib.AAAA('::1')))
+        rep.add_auth(dnslib.RR('example.org', dnslib.QTYPE.SOA, ttl=900, rdata=dnslib.SOA('ns', 'h')))
+        slots = wire.ttl_slots(rep.pack())
+        self.assertEqual([t for _, t in slots], [300, 900])
+
+        other = _q('mixed.example.org', 'AAAA', do=True)
+        other.header.rd = 0
+        oq = wire.parse_query(other.pack())
+        out = dnslib.DNSRecord.parse(wire.render(rep.pack(), oq, slots, 100))
+        self.assertEqual(out.header.id, other.header.id)
+        self.assertEqual(str(out.q.qname), 'mixed.example.org.')
+        self.assertEqual(out.header.rd, 0)
+        self.assertEqual([rr.ttl for rr in out.rr + out.auth], [200, 800])
+
+    def test_unusual_queries_fall_back(self):
+        from dns_proxy import wire
+        self.assertIsNone(wire.parse_query(b'\x00' * 5))
+        resp = _q('a.example').reply().pack()            # a response, not a query
+        self.assertIsNone(wire.parse_query(resp))
+
+    def test_truncate_for_udp(self):
+        from dns_proxy import wire
+        req = _q('big.example', 'TXT')
+        rep = req.reply()
+        for i in range(40):
+            rep.add_answer(dnslib.RR(req.q.qname, dnslib.QTYPE.TXT, ttl=60, rdata=dnslib.TXT('x' * 50)))
+        packed = rep.pack()
+        self.assertGreater(len(packed), 512)
+        out = dnslib.DNSRecord.parse(wire.truncate_for_udp(packed, 512))
+        self.assertEqual(out.header.tc, 1)
+        self.assertEqual(len(out.rr), 0)
+        self.assertEqual(str(out.q.qname), 'big.example.')
+        self.assertIs(wire.truncate_for_udp(b'short', 512), b'short')

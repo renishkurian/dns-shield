@@ -13,9 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import dnslib
-from dnslib.server import DNSServer, BaseResolver, DNSHandler, DNSLogger
+from dnslib.server import BaseResolver
 
-from dns_proxy import cache, dns_logger, forwarder, hit_counters, runtime_stats
+from dns_proxy import cache, dns_logger, forwarder, hit_counters, runtime_stats, wire
 from dns_proxy.local_dns import get_local_dns
 from dns_proxy.log_exclusions import is_domain_log_excluded
 
@@ -27,6 +27,11 @@ def is_shield_active() -> bool:
     # Imported lazily: dns.shield needs a configured Django app registry.
     from dns.shield import is_shield_active as _active
     return _active()
+
+
+def peek_shield_active() -> bool:
+    from dns.shield import peek_shield_active as _peek
+    return _peek()
 
 
 # Canary domains to disable DoH and Apple iCloud Private Relay, forcing local DNS proxy usage
@@ -51,8 +56,12 @@ _rate_limiter_last_sweep = 0.0
 
 
 def _check_rate_limit(client_ip: str, limit: int = RATE_LIMIT, window_sec: float = RATE_WINDOW_SEC) -> bool:
-    """Return True if request is allowed, False if client rate limit exceeded."""
+    """Return True if request is allowed, False if client rate limit exceeded.
+    The host itself (loopback) is never limited: it can't be a flood or
+    amplification source, and local tools/benchmarks would otherwise trip it."""
     global _rate_limiter_last_sweep
+    if client_ip.startswith('127.') or client_ip == '::1':
+        return True
     now = time.monotonic()
     cutoff = now - window_sec
     with _rate_limiter_lock:
@@ -233,6 +242,106 @@ class DNSShieldResolver(BaseResolver):
                         'Blocked (DNS Rebinding)')
         return None
 
+    # ── fast path ────────────────────────────────────────────────────────────
+
+    def fast_resolve(self, data: bytes, client_ip: str):
+        """
+        Answer straight from the cache using raw wire bytes — no dnslib parse,
+        no rule evaluation (the cache only holds answers/verdicts that already
+        passed rule evaluation for this client's group, and it is cleared on
+        every rules reload).
+
+        Returns (reply_bytes or None, parsed Query or None, rate_state) where
+        rate_state is None (not checked), 'ok' or 'limited'. A None reply
+        means "use the full resolver" (pass rate_state on to it).
+        """
+        q = wire.parse_query(data)
+        if q is None:
+            return None, None, None
+        m = self.matcher
+        if (m.access_allowed_clients or m.access_disallowed_clients) and not m.is_client_allowed(client_ip):
+            return None, q, None
+        # Runs on the event loop: read the snapshot only, never the DB
+        # (StateRefresher keeps it current from a background thread).
+        clients = _client_state_value
+        if clients.loaded_at == 0.0:
+            return None, q, None
+        if client_ip in clients.blocked or client_ip in clients.bypass:
+            return None, q, None
+        if m.disable_ipv6_enabled and q.qtype == 28:
+            return None, q, None
+        if not peek_shield_active():
+            return None, q, None
+        rate_state = None
+        if m.rate_limiting_enabled:
+            # Counted once here; the full resolver is told the outcome so a
+            # cache miss isn't counted twice.
+            rate_state = 'ok' if _check_rate_limit(client_ip) else 'limited'
+            if rate_state == 'limited':
+                return None, q, rate_state
+
+        group_id = clients.groups.get(client_ip)
+        hit = cache.get_cache().get_wire(q, group_id)
+        if hit is None:
+            return None, q, rate_state
+        reply, entry, remaining, orig_ttl = hit
+
+        runtime_stats.count_query()
+        domain = q.qname[:-1]
+        qtype = dnslib.QTYPE.get(q.qtype, str(q.qtype))
+        log_ip = _anonymized_ip(client_ip, m.anonymize_client_ip_enabled)
+        meta = entry.meta
+        if entry.kind == cache.ANSWER:
+            _emit(domain, log_ip, 'allowed', qtype, '', 0.0,
+                  resolved_ip=meta.get('resolved_ip'), resolved_by='Cache', ttl=int(remaining))
+            if orig_ttl >= PREFETCH_MIN_TTL and remaining <= max(2.0, orig_ttl * PREFETCH_WINDOW_FRACTION):
+                try:
+                    _maybe_prefetch(self, dnslib.DNSRecord.parse(data), group_id,
+                                    *self._upstream(client_ip, clients), remaining, orig_ttl)
+                except Exception:
+                    pass
+        else:
+            if meta.get('module'):
+                self._hit(meta['module'])
+            if meta.get('pattern_id') is not None:
+                hit_counters.bump_pattern(meta['pattern_id'])
+            if meta.get('domain_rule'):
+                hit_counters.bump_domain(meta['domain_rule'])
+            _emit(domain, log_ip, meta['status'], qtype, meta['rule'], 0.0, resolved_by=meta['resolved_by'])
+        return reply, q, rate_state
+
+    def _upstream(self, client_ip, clients):
+        if client_ip in clients.tor:
+            return TOR_DNS_HOST, TOR_DNS_PORT
+        return self.upstream_host, self.upstream_port
+
+    def slow_resolve(self, data: bytes, client_ip: str, rate_state: str | None = None, protocol: str = 'udp',
+                     udp_size: int | None = None) -> bytes | None:
+        """Full resolver path on raw bytes; returns the packed reply (or None to drop)."""
+        try:
+            request = dnslib.DNSRecord.parse(data)
+        except Exception:
+            # Malformed: answer FORMERR if we can at least echo the id.
+            if len(data) >= 12:
+                return data[:2] + b'\x80\x01' + b'\x00' * 8
+            return None
+        handler = _Handler(client_ip, rate_state)
+        try:
+            reply = self.resolve(request, handler)
+        except Exception as exc:
+            logger.error(f"Resolver error for {request.q.qname}: {exc}")
+            reply = request.reply()
+            reply.header.rcode = dnslib.RCODE.SERVFAIL
+        packed = reply.pack()
+        if protocol == 'udp':
+            if udp_size is None:
+                udp_size = 512
+                for rr in request.ar:
+                    if rr.rtype == dnslib.QTYPE.OPT:
+                        udp_size = max(512, rr.rclass)
+            packed = wire.truncate_for_udp(packed, udp_size)
+        return packed
+
     # ── main entry point ─────────────────────────────────────────────────────
 
     def resolve(self, request: dnslib.DNSRecord, handler) -> dnslib.DNSRecord:
@@ -255,11 +364,18 @@ class DNSShieldResolver(BaseResolver):
         def ms():
             return (time.monotonic() - start) * 1000
 
-        def blocked(module, status, rule, resolved_by):
+        def blocked(module, status, rule, resolved_by, pattern_id=None, domain_rule=None, group=None):
             if module:
                 self._hit(module)
             _emit(domain, log_ip, status, qtype, rule, ms(), resolved_by=resolved_by)
-            return self._blocked(request)
+            reply = self._blocked(request)
+            # Remember the decision: repeats are answered by the fast path
+            # without evaluating any rules (cleared on every rules reload).
+            dns_cache.put_verdict(request, reply, group, {
+                'status': status, 'rule': rule, 'resolved_by': resolved_by, 'module': module,
+                'pattern_id': pattern_id, 'domain_rule': domain_rule,
+            })
+            return reply
 
         def refused(status, rule, resolved_by, rcode=dnslib.RCODE.REFUSED):
             _emit(domain, log_ip, status, qtype, rule, ms(), resolved_by=resolved_by)
@@ -278,7 +394,9 @@ class DNSShieldResolver(BaseResolver):
             return refused('blocked_client', 'Client not in allowed access list', 'Blocked (Access Control)')
 
         # 0.00 Rate Limit Guard — flood & amplification attack protection
-        if getattr(m, 'rate_limiting_enabled', True) and not _check_rate_limit(client_ip):
+        rate_state = getattr(handler, 'rate_state', None)
+        if getattr(m, 'rate_limiting_enabled', True) and (
+                rate_state == 'limited' or (rate_state is None and not _check_rate_limit(client_ip))):
             self._hit('rate_limit')
             return refused('blocked_client', f'Rate Limit Exceeded (>{RATE_LIMIT} queries/{RATE_WINDOW_SEC:g}s)',
                            'Blocked (Rate Limit)')
@@ -311,7 +429,8 @@ class DNSShieldResolver(BaseResolver):
 
         # 0.07 Canary domains (prevent DoH and Apple iCloud Private Relay bypass)
         if getattr(m, 'canary_blocking_enabled', True) and domain_lower in CANARY_DOMAINS:
-            return blocked('canary', 'blocked_domain', 'Canary (DoH/iCloud Bypass)', 'Blocked (Canary)')
+            return blocked('canary', 'blocked_domain', 'Canary (DoH/iCloud Bypass)', 'Blocked (Canary)',
+                           group=clients.groups.get(client_ip))
 
         # 0.1 Resolve identity (group) — from the in-memory client map, no DB hit
         group_id = clients.groups.get(client_ip)
@@ -331,25 +450,28 @@ class DNSShieldResolver(BaseResolver):
                 if pattern_match:
                     pid, pname = pattern_match
                     hit_counters.bump_pattern(pid)
-                    return blocked(None, 'blocked_pattern', pname, 'Blocked (Pattern)')
+                    return blocked(None, 'blocked_pattern', pname, 'Blocked (Pattern)',
+                                   pattern_id=pid, group=group_id)
 
                 # 3. Domain blocklist
                 domain_match = m.match_domain(domain, group_id=group_id)
                 if domain_match:
                     hit_counters.bump_domain(domain_match)
-                    return blocked(None, 'blocked_domain', domain_match, 'Blocked (Domain)')
+                    return blocked(None, 'blocked_domain', domain_match, 'Blocked (Domain)',
+                                   domain_rule=domain_match, group=group_id)
 
                 # 4. Gravity (adlists)
                 if m.in_gravity(domain):
-                    return blocked(None, 'blocked_list', '', 'Blocked (Gravity)')
+                    return blocked(None, 'blocked_list', '', 'Blocked (Gravity)', group=group_id)
 
                 # 4.5 AI Heuristic (DGA)
                 if getattr(m, 'dga_protection_enabled', True) and m.is_dga(domain):
-                    return blocked('dga', 'blocked_ai', 'AI: High Entropy (DGA)', 'Blocked (AI)')
+                    return blocked('dga', 'blocked_ai', 'AI: High Entropy (DGA)', 'Blocked (AI)', group=group_id)
 
                 # 4.6 Native Adblock engine match
                 if verdict and verdict[0] == 'block':
-                    return blocked('adblock', 'blocked_list', f"Adblock: {verdict[1]}", 'Blocked (Adblock)')
+                    return blocked('adblock', 'blocked_list', f"Adblock: {verdict[1]}", 'Blocked (Adblock)',
+                                   group=group_id)
 
         # 4.9 Answer cache (keyed per group)
         cached_resp, remaining, orig_ttl = dns_cache.get_with_ttl(request, group_id)
@@ -393,7 +515,12 @@ class DNSShieldResolver(BaseResolver):
             module, status, reason, resolved_by = inspection
             self._hit(module)
             _emit(domain, log_ip, status, qtype, reason, ms(), resolved_by=resolved_by, ttl=0)
-            return self._blocked(request)
+            blocked_reply = self._blocked(request)
+            dns_cache.put_verdict(request, blocked_reply, group_id, {
+                'status': status, 'rule': reason, 'resolved_by': resolved_by, 'module': module,
+                'pattern_id': None, 'domain_rule': None,
+            }, ttl=max(30, min(300, _get_min_ttl(reply) or 300)))
+            return blocked_reply
 
         # 5.3 HTTPS (Type 65) / SVCB (Type 64) ECH Evasion Protection
         if request.q.qtype in (64, 65) and getattr(m, 'https_ech_protection_enabled', True):
@@ -409,6 +536,14 @@ class DNSShieldResolver(BaseResolver):
         # anything else (SERVFAIL, REFUSED, truncated).
         dns_cache.put(request, reply, group_id)
         return reply
+
+
+class _Handler:
+    __slots__ = ('client_address', 'rate_state')
+
+    def __init__(self, client_ip, rate_state=None):
+        self.client_address = (client_ip, 0)
+        self.rate_state = rate_state
 
 
 # ─── Cache prefetch ──────────────────────────────────────────────────────────
@@ -536,6 +671,37 @@ def _client_state() -> _ClientState:
         _client_state_lock.release()
 
 
+class StateRefresher:
+    """Background thread that keeps the client map and shield state fresh, so
+    the event-loop fast path only ever reads in-memory snapshots."""
+
+    def __init__(self, interval: float = 2.0):
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name='dns-state-refresh', daemon=True)
+
+    def start(self):
+        self._refresh()
+        self._thread.start()
+        return self
+
+    def _refresh(self):
+        try:
+            from django.db import close_old_connections
+            close_old_connections()
+            _client_state()
+            is_shield_active()
+        except Exception as exc:
+            logger.debug(f"state refresh failed: {exc}")
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            self._refresh()
+
+    def stop(self):
+        self._stop.set()
+
+
 def invalidate_client_state():
     global _client_state_value
     st = _client_state_value
@@ -597,15 +763,21 @@ def _get_dnssec_status(reply: dnslib.DNSRecord) -> str:
 # (spinning up a loop per call) — and a NameError on `client_ip` meant every
 # broadcast silently failed, so the live query feed never received anything.
 
-_broadcast_queue: queue.Queue = queue.Queue(maxsize=5000)
+_broadcast_queue: queue.Queue = queue.Queue(maxsize=2000)
 _broadcast_thread: threading.Thread | None = None
 _broadcast_thread_lock = threading.Lock()
 
+BROADCAST_INTERVAL = 0.25    # seconds between pushes to the live feed
+BROADCAST_MAX_EVENTS = 50    # per push (~200 events/s is more than a browser can show)
+broadcast_stats = {'sent': 0, 'skipped': 0}
+
 
 def _broadcast_worker():
-    # A plain daemon thread owning one event loop: blocking queue.get() happens
-    # here, never inside asyncio's executor (whose threads are joined at exit
-    # and would hang proxy shutdown).
+    # A plain daemon thread owning one event loop. Events are pushed to Redis
+    # in batches: one group_send per query cost ~100 µs of GIL time and capped
+    # the whole server at ~2k queries/s. Under heavy load the feed shows the
+    # newest events and skips the rest (it's a live view; the DB log is
+    # complete).
     from channels.layers import get_channel_layer
     channel_layer = get_channel_layer()
     if channel_layer is None:
@@ -613,12 +785,26 @@ def _broadcast_worker():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     while True:
-        data = _broadcast_queue.get()
-        if data is None:
+        first = _broadcast_queue.get()
+        if first is None:
             break
+        time.sleep(BROADCAST_INTERVAL)
+        events = [first]
+        while True:
+            try:
+                ev = _broadcast_queue.get_nowait()
+            except queue.Empty:
+                break
+            if ev is None:
+                break
+            events.append(ev)
+        if len(events) > BROADCAST_MAX_EVENTS:
+            broadcast_stats['skipped'] += len(events) - BROADCAST_MAX_EVENTS
+            events = events[-BROADCAST_MAX_EVENTS:]
         try:
             loop.run_until_complete(
-                channel_layer.group_send('query_log', {'type': 'query_event', 'data': data}))
+                channel_layer.group_send('query_log', {'type': 'query_batch', 'events': events}))
+            broadcast_stats['sent'] += len(events)
         except Exception as exc:
             logger.debug(f"Live feed broadcast failed: {exc}")
             time.sleep(1)
@@ -654,7 +840,7 @@ def _broadcast(domain, log_ip, status, qtype, matched_rule, elapsed,
             'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         })
     except queue.Full:
-        pass  # live feed is best-effort; never slow down DNS for it
+        broadcast_stats['skipped'] += 1  # live feed is best-effort; never slow down DNS for it
 
 
 # Back-compat shims (hit counters are now batched in dns_proxy.hit_counters)
@@ -705,22 +891,14 @@ class DoTServer:
                     break
                 raw = await asyncio.wait_for(reader.readexactly(msg_len), timeout=read_timeout)
 
-                try:
-                    dns_req = dnslib.DNSRecord.parse(raw)
-                except Exception:
+                # Same fast path as plain DNS; misses go to a worker thread
+                # because the full resolver does blocking upstream I/O.
+                packed, _q, rate_state = self.resolver.fast_resolve(raw, client_ip)
+                if packed is None:
+                    packed = await asyncio.get_running_loop().run_in_executor(
+                        None, self.resolver.slow_resolve, raw, client_ip, rate_state, 'tcp', None)
+                if packed is None:
                     break
-
-                class _Handler:
-                    client_address = (client_ip, DOT_PORT)
-
-                # resolver.resolve() is a synchronous, blocking call (it does
-                # real network I/O to the upstream with multi-second timeouts).
-                # Run it in the default executor so one slow DoT query doesn't
-                # stall every other DoT connection on this event loop.
-                reply = await asyncio.get_running_loop().run_in_executor(
-                    None, self.resolver.resolve, dns_req, _Handler()
-                )
-                packed = reply.pack()
                 # Write 2-byte length prefix + reply
                 writer.write(struct.pack('!H', len(packed)) + packed)
                 await writer.drain()
@@ -810,44 +988,26 @@ def _dot_cert_paths() -> tuple[str | None, str | None]:
 
 # ─── Singleton server ────────────────────────────────────────────────────────
 
-# dnslib's default logger prints every request and reply to stdout (two lines
-# per query into proxy.log). Keep only decode errors.
-_QUIET_DNSLIB_LOGGER = DNSLogger(log='-request,-reply,-truncated', prefix=True)
-
-_server: DNSServer | None = None
-_tcp_server: DNSServer | None = None
+_server = None   # dns_proxy.server.FastDNSServer
+_refresher = None
 _dot_server: DoTServer | None = None
 _server_lock = threading.Lock()
 
 
 def start_proxy(host: str, port: int, upstream_host: str, upstream_port: int,
-                matcher) -> DNSServer:
-    global _server, _tcp_server, _dot_server
+                matcher, reuse_port: bool = False, enable_dot: bool = True):
+    """Start the UDP+TCP listener (and DoT if a cert exists). Returns the server."""
+    global _server, _dot_server
+    from dns_proxy.server import FastDNSServer
     with _server_lock:
-        if _server is not None or _tcp_server is not None:
+        if _server is not None:
             return _server
         resolver = DNSShieldResolver(matcher, upstream_host, upstream_port)
-
-        # DNS over UDP
-        _server = DNSServer(
-            resolver,
-            address=host,
-            port=port,
-            tcp=False,
-            logger=_QUIET_DNSLIB_LOGGER,
-        )
-
-        # DNS over TCP
-        _tcp_server = DNSServer(
-            resolver,
-            address=host,
-            port=port,
-            tcp=True,
-            logger=_QUIET_DNSLIB_LOGGER,
-        )
-
+        global _refresher
+        if _refresher is None:
+            _refresher = StateRefresher().start()
+        _server = FastDNSServer(resolver, host, port, reuse_port=reuse_port)
         _server.start_thread()
-        _tcp_server.start_thread()
 
         logger.info(
             f"DNS proxy listening on {host}:{port} "
@@ -855,29 +1015,31 @@ def start_proxy(host: str, port: int, upstream_host: str, upstream_port: int,
         )
 
         # DNS-over-TLS on port 853 (optional — requires cert)
-        certfile, keyfile = _dot_cert_paths()
-        if certfile and keyfile:
-            _dot_server = DoTServer(resolver, host, certfile, keyfile)
-            _dot_server.start_thread()
-        else:
-            logger.info(
-                "DoT (port 853) disabled — no TLS cert found. "
-                "Set dot_cert_path / dot_key_path in System Settings or place cert at "
-                "/etc/ssl/dns-shield/fullchain.pem + privkey.pem"
-            )
+        if enable_dot:
+            certfile, keyfile = _dot_cert_paths()
+            if certfile and keyfile:
+                _dot_server = DoTServer(resolver, host, certfile, keyfile)
+                _dot_server.start_thread()
+            else:
+                logger.info(
+                    "DoT (port 853) disabled — no TLS cert found. "
+                    "Set dot_cert_path / dot_key_path in System Settings or place cert at "
+                    "/etc/ssl/dns-shield/fullchain.pem + privkey.pem"
+                )
 
         return _server
 
 
+def get_server():
+    return _server
+
+
 def stop_proxy():
-    global _server, _tcp_server, _dot_server
+    global _server, _dot_server
     with _server_lock:
         if _server:
             _server.stop()
             _server = None
-        if _tcp_server:
-            _tcp_server.stop()
-            _tcp_server = None
         if _dot_server:
             _dot_server.stop()
             _dot_server = None

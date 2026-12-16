@@ -53,9 +53,22 @@ def is_shield_active():
             
         return active
     except Exception as e:
-        # Fallback to active on error to ensure protection
+        # Fallback to the last known state on error, and don't retry the DB on
+        # every single query until the next refresh window.
         logger.error(f"Error checking shield status: {e}")
-        return True
+        with _lock:
+            _shield_cache['last_check'] = now
+            return _shield_cache['active']
+
+def peek_shield_active():
+    """Last known shield state without touching the DB (safe on an event
+    loop). A background thread keeps it fresh via is_shield_active()."""
+    if not _shield_cache['active']:
+        until = _shield_cache['disabled_until']
+        if until > 0 and time.time() > until:
+            return True
+    return _shield_cache['active']
+
 
 def set_shield_status(active, duration_minutes=0):
     """

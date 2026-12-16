@@ -3,6 +3,23 @@ import threading
 import dnslib
 from collections import OrderedDict
 
+from dns_proxy import wire
+
+ANSWER = 'answer'
+VERDICT = 'verdict'   # a block decision (e.g. gravity, DGA, CNAME uncloaking)
+
+
+class _Entry:
+    __slots__ = ('packed', 'stored_at', 'expiry', 'slots', 'kind', 'meta')
+
+    def __init__(self, packed, stored_at, expiry, slots, kind, meta):
+        self.packed = packed
+        self.stored_at = stored_at
+        self.expiry = expiry
+        self.slots = slots      # TTL offsets in packed (None = fast path unusable)
+        self.kind = kind
+        self.meta = meta        # logging info for fast-path hits
+
 
 def _dnssec_ok(request: dnslib.DNSRecord) -> bool:
     """True if the request carries an EDNS0 OPT record with the DO bit set."""
@@ -93,9 +110,9 @@ class DNSCache:
         key = self._make_key(request, group_id)
         with self._lock:
             entry = self._cache.get(key)
-            if entry is None:
+            if entry is None or entry.kind != ANSWER:
                 return None, False, 0, 0
-            packed, stored_at, expiry = entry
+            packed, stored_at, expiry = entry.packed, entry.stored_at, entry.expiry
             now = time.time()
             is_stale = now >= expiry
             if is_stale:
@@ -124,7 +141,48 @@ class DNSCache:
         with self._lock:
             self._cache.clear()
 
-    def put(self, request: dnslib.DNSRecord, response: dnslib.DNSRecord, group_id=None):
+    # ── fast path (raw wire bytes, no dnslib) ──────────────────────────────
+
+    def get_wire(self, query: 'wire.Query', group_id=None):
+        """
+        Fast-path lookup straight from a parsed wire query.
+        Returns (reply_bytes, entry, remaining, original_ttl) or None.
+        """
+        key = (query.qname, query.qtype, query.qclass, query.do, group_id)
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                return None
+            now = time.time()
+            if now >= entry.expiry:
+                return None   # expired: slow path handles stale/refresh
+            if entry.slots is None:
+                return None
+            self._cache.move_to_end(key)
+        if entry.kind == ANSWER:
+            self.hits += 1
+        elapsed = int(now - entry.stored_at)
+        return (wire.render(entry.packed, query, entry.slots, elapsed), entry,
+                entry.expiry - now, int(entry.expiry - entry.stored_at))
+
+    def put_verdict(self, request: dnslib.DNSRecord, reply: dnslib.DNSRecord, group_id, meta: dict,
+                    ttl: int = 3600):
+        """Remember a block decision so repeats skip rule evaluation entirely.
+        The whole cache is cleared whenever rules reload, so this can't go stale
+        with respect to rule changes."""
+        packed = reply.pack()
+        now = time.time()
+        entry = _Entry(packed, now, now + ttl, (), VERDICT, meta)
+        self._store(self._make_key(request, group_id), entry)
+
+    def _store(self, key, entry):
+        with self._lock:
+            self._cache[key] = entry
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.max_size:
+                self._cache.popitem(last=False)
+
+    def put(self, request: dnslib.DNSRecord, response: dnslib.DNSRecord, group_id=None, meta=None):
         with self._lock:
             min_ttl_floor = self.min_ttl
             max_ttl_ceiling = self.max_ttl
@@ -150,13 +208,17 @@ class DNSCache:
         else:
             return
 
-        key = self._make_key(request, group_id)
+        if meta is None:
+            resolved_ip = None
+            for rr in response.rr:
+                if rr.rtype in (dnslib.QTYPE.A, dnslib.QTYPE.AAAA):
+                    resolved_ip = str(rr.rdata)
+                    break
+            meta = {'resolved_ip': resolved_ip}
+        packed = response.pack()
         now = time.time()
-        with self._lock:
-            self._cache[key] = (response.pack(), now, now + ttl)
-            self._cache.move_to_end(key)
-            while len(self._cache) > self.max_size:
-                self._cache.popitem(last=False)
+        self._store(self._make_key(request, group_id),
+                    _Entry(packed, now, now + ttl, wire.ttl_slots(packed), ANSWER, meta))
 
     def _make_key(self, request: dnslib.DNSRecord, group_id=None):
         # group_id is part of the key: CNAME-uncloaking verdicts depend on the

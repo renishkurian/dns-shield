@@ -22,6 +22,12 @@ class QueryLogConsumer(AsyncWebsocketConsumer):
     async def query_event(self, event):
         await self.send(text_data=json.dumps(event['data']))
 
+    async def query_batch(self, event):
+        # The DNS proxy batches live-feed events (see dns_proxy.proxy._broadcast_worker);
+        # unpack so the browser still receives one JSON object per query.
+        for data in event['events']:
+            await self.send(text_data=json.dumps(data))
+
 
 class GravityConsumer(AsyncWebsocketConsumer):
     """Streams gravity update progress to admin users."""

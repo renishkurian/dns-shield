@@ -31,6 +31,11 @@ def count_query():
     _queries_total += 1
 
 
+def _has_uvloop() -> bool:
+    from dns_proxy import server
+    return server.uvloop is not None
+
+
 def _rss_mb() -> float | None:
     try:
         with open('/proc/self/statm') as f:
@@ -64,6 +69,9 @@ def snapshot(matcher=None) -> dict:
         'prefetch': dict(proxy.prefetch_stats),
         'log_queue_depth': dns_logger._queue.qsize(),
         'live_feed_queue_depth': proxy._broadcast_queue.qsize(),
+        'live_feed': dict(proxy.broadcast_stats),
+        'server': proxy.get_server().stats() if proxy.get_server() else {},
+        'event_loop': 'uvloop' if _has_uvloop() else 'asyncio',
     }
     if matcher is not None:
         try:

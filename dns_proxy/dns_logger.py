@@ -6,6 +6,8 @@ and writes to SQLite in batches, keeping DNS resolution <2ms latency.
 import threading
 import queue
 import logging
+import time
+from datetime import datetime, timezone
 
 logger = logging.getLogger('dns_proxy')
 
@@ -19,7 +21,24 @@ FLUSH_INTERVAL = 2.0  # seconds
 
 
 _FIELDS = ('domain', 'client_ip', 'status', 'query_type', 'matched_rule',
-           'response_time_ms', 'resolved_ip', 'resolved_by', 'dnssec_status', 'ttl')
+           'response_time_ms', 'resolved_ip', 'resolved_by', 'dnssec_status', 'ttl', 'timestamp')
+_INSERT_SQL = None
+_dropped = 0
+_last_drop_warning = 0.0
+
+
+def _insert_sql(QueryLog):
+    global _INSERT_SQL
+    if _INSERT_SQL is None:
+        table = QueryLog._meta.db_table
+        cols = ', '.join(f'"{QueryLog._meta.get_field(f).column}"' for f in _FIELDS)
+        _INSERT_SQL = f'INSERT INTO "{table}" ({cols}) VALUES ({", ".join("?" * len(_FIELDS))})'
+    return _INSERT_SQL
+
+
+def _fmt_ts(epoch: float) -> str:
+    # Django's SQLite format for an aware UTC datetime (USE_TZ=True).
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f')
 
 
 def _worker():
@@ -76,8 +95,13 @@ def _flush(QueryLog, batch) -> bool:
     from django.db import close_old_connections, OperationalError
     close_old_connections()
     try:
-        objs = [QueryLog(**dict(zip(_FIELDS, row))) for row in batch]
-        QueryLog.objects.bulk_create(objs, batch_size=500)
+        # Raw executemany: building a Django model instance per row cost more
+        # CPU than the insert itself at high query rates.
+        from django.db import connection, transaction
+        rows = [row[:-1] + (_fmt_ts(row[-1]),) for row in batch]
+        with transaction.atomic():
+            with connection.cursor() as cur:
+                cur.executemany(_insert_sql(QueryLog).replace('?', '%s'), rows)
     except OperationalError as exc:
         logger.warning(f"QueryLog flush deferred ({len(batch)} entries): {exc}")
         return False
@@ -131,6 +155,12 @@ def log_query(domain: str, client_ip: str, status: str, query_type: str,
         start()
     try:
         _queue.put_nowait((domain, client_ip, status, query_type, matched_rule or '',
-                           response_time_ms, resolved_ip, resolved_by, dnssec_status, ttl))
+                           response_time_ms, resolved_ip, resolved_by or '', dnssec_status, ttl,
+                           time.time()))
     except queue.Full:
-        logger.warning("QueryLog queue full — dropping entry")
+        global _dropped, _last_drop_warning
+        _dropped += 1
+        now = time.monotonic()
+        if now - _last_drop_warning > 30:   # one line per 30s, not one per query
+            _last_drop_warning = now
+            logger.warning(f"QueryLog queue full — {_dropped} entries dropped so far")
