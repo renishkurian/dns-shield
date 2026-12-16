@@ -132,6 +132,8 @@ urlpatterns = [
 
     # System Health
     path('system/health', views.SystemHealthView.as_view()),
+    path('system/proxy-stats', views.SystemProxyStatsView.as_view()),
+    path('system/db-maintenance', views.SystemDbMaintenanceView.as_view()),
 
     # Historical stats
     path('stats/history', views.StatsHistoryView.as_view()),

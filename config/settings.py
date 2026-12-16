@@ -151,7 +151,7 @@ UPSTREAM_DNS_PORT = int(os.environ.get('UPSTREAM_DNS_PORT', 5335))
 TRUSTED_PROXIES = [
     p.strip() for p in os.environ.get('TRUSTED_PROXIES', '127.0.0.1,::1').split(',') if p.strip()
 ]
-DNS_CACHE_SIZE = int(os.environ.get('DNS_CACHE_SIZE', 10000))
+DNS_CACHE_SIZE = int(os.environ.get('DNS_CACHE_SIZE', 50000))
 
 # REST Framework
 REST_FRAMEWORK = {
@@ -166,7 +166,18 @@ REST_FRAMEWORK = {
     'PAGE_SIZE': 100,
 }
 
-# Logging
+# Logging — proxy runs as root, web as www-data; keep shared log world-writable.
+import logging.handlers
+
+class WorldWritableRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    def _open(self):
+        stream = super()._open()
+        try:
+            os.chmod(self.baseFilename, 0o666)
+        except OSError:
+            pass
+        return stream
+
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
@@ -182,7 +193,7 @@ LOGGING = {
             'formatter': 'verbose',
         },
         'file': {
-            'class': 'logging.handlers.RotatingFileHandler',
+            'class': 'config.settings.WorldWritableRotatingFileHandler',
             'filename': BASE_DIR / 'logs' / 'dns_shield.log',
             'maxBytes': 10 * 1024 * 1024,
             'backupCount': 5,

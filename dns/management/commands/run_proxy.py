@@ -63,12 +63,20 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS('DNS proxy running. Press Ctrl+C to stop.'))
         last_token = _current_reload_token()
 
+        from dns_proxy import runtime_stats, hit_counters
+        last_publish = 0.0
+
         while not stop.is_set():
-            time.sleep(1)
+            stop.wait(1)
+            now = time.monotonic()
+            if now - last_publish >= runtime_stats.PUBLISH_INTERVAL:
+                runtime_stats.publish(matcher)
+                last_publish = now
             token = _current_reload_token()
             if token is not None and token != last_token:
                 self.stdout.write('Rules changed — reloading matcher…')
                 matcher.reload()
+                proxy.invalidate_client_state()
                 try:
                     from dns_proxy.local_dns import reload_local_dns
                     reload_local_dns()
@@ -82,5 +90,6 @@ class Command(BaseCommand):
                 last_token = token
 
         proxy.stop_proxy()
+        hit_counters.stop()
         dns_logger.stop()
         self.stdout.write(self.style.SUCCESS('DNS proxy stopped.'))

@@ -37,6 +37,8 @@ class DNSCache:
         self.max_ttl = 0          # 0 = no ceiling
         self.negative_ttl = 60    # how long to cache NXDOMAIN answers
         self.stale_grace_seconds = 3600  # serve expired entries this long if upstream fails
+        self.hits = 0
+        self.misses = 0
 
     def configure(self, min_ttl=0, max_ttl=0, negative_ttl=60, stale_grace_seconds=3600):
         with self._lock:
@@ -45,26 +47,54 @@ class DNSCache:
             self.negative_ttl = max(0, int(negative_ttl or 0))
             self.stale_grace_seconds = max(0, int(stale_grace_seconds or 0))
 
-    def get(self, request: dnslib.DNSRecord):
+    def get(self, request: dnslib.DNSRecord, group_id=None):
         """Return a fresh cached response, or None if missing/expired."""
-        resp, _stale = self._get_internal(request, allow_stale=False)
+        resp, _stale, _remaining, _ttl = self._get_internal(request, allow_stale=False, group_id=group_id)
         return resp
 
-    def get_stale(self, request: dnslib.DNSRecord):
+    def get_with_ttl(self, request: dnslib.DNSRecord, group_id=None):
+        """Return (response, seconds_remaining, original_ttl) or (None, 0, 0).
+        Used by the resolver to decide when to prefetch a popular name."""
+        resp, _stale, remaining, ttl = self._get_internal(request, allow_stale=False, group_id=group_id)
+        if resp is None:
+            self.misses += 1
+            return None, 0, 0
+        self.hits += 1
+        return resp, remaining, ttl
+
+    def stats(self) -> dict:
+        with self._lock:
+            size = len(self._cache)
+        total = self.hits + self.misses
+        return {
+            'size': size,
+            'max_size': self.max_size,
+            'hits': self.hits,
+            'misses': self.misses,
+            'hit_ratio': round(self.hits / total * 100, 1) if total else 0.0,
+        }
+
+    def evict(self, request: dnslib.DNSRecord, group_id=None):
+        key = self._make_key(request, group_id)
+        with self._lock:
+            self._cache.pop(key, None)
+
+    def get_stale(self, request: dnslib.DNSRecord, group_id=None):
         """
         Return a cached response even if its TTL has expired, as long as it's
         within stale_grace_seconds of expiry. Used when the upstream resolver
         fails (timeout/SERVFAIL) so an outage doesn't break already-cached names.
         Returns (response, is_stale) or (None, False).
         """
-        return self._get_internal(request, allow_stale=True)
+        resp, stale, _remaining, _ttl = self._get_internal(request, allow_stale=True, group_id=group_id)
+        return resp, stale
 
-    def _get_internal(self, request: dnslib.DNSRecord, allow_stale: bool):
-        key = self._make_key(request)
+    def _get_internal(self, request: dnslib.DNSRecord, allow_stale: bool, group_id=None):
+        key = self._make_key(request, group_id)
         with self._lock:
             entry = self._cache.get(key)
             if entry is None:
-                return None, False
+                return None, False, 0, 0
             packed, stored_at, expiry = entry
             now = time.time()
             is_stale = now >= expiry
@@ -75,26 +105,26 @@ class DNSCache:
                 # them as expired.
                 if now >= expiry + self.stale_grace_seconds:
                     del self._cache[key]
-                    return None, False
+                    return None, False, 0, 0
                 if not allow_stale:
-                    return None, False
+                    return None, False, 0, 0
             else:
                 self._cache.move_to_end(key)
         try:
             resp = dnslib.DNSRecord.parse(packed)
         except Exception:
-            return None, False
+            return None, False, 0, 0
         elapsed = int(now - stored_at)
         for rr in resp.rr + resp.auth:
             rr.ttl = max(1, rr.ttl - elapsed) if not is_stale else 1
         resp.header.id = request.header.id
-        return resp, is_stale
+        return resp, is_stale, max(0.0, expiry - now), int(expiry - stored_at)
 
     def clear(self):
         with self._lock:
             self._cache.clear()
 
-    def put(self, request: dnslib.DNSRecord, response: dnslib.DNSRecord):
+    def put(self, request: dnslib.DNSRecord, response: dnslib.DNSRecord, group_id=None):
         with self._lock:
             min_ttl_floor = self.min_ttl
             max_ttl_ceiling = self.max_ttl
@@ -120,7 +150,7 @@ class DNSCache:
         else:
             return
 
-        key = self._make_key(request)
+        key = self._make_key(request, group_id)
         now = time.time()
         with self._lock:
             self._cache[key] = (response.pack(), now, now + ttl)
@@ -128,9 +158,12 @@ class DNSCache:
             while len(self._cache) > self.max_size:
                 self._cache.popitem(last=False)
 
-    def _make_key(self, request: dnslib.DNSRecord):
+    def _make_key(self, request: dnslib.DNSRecord, group_id=None):
+        # group_id is part of the key: CNAME-uncloaking verdicts depend on the
+        # client's group, so one group's allowed answer must not be served to
+        # another group that blocks the CNAME target.
         q = request.q
-        return (str(q.qname).lower(), q.qtype, q.qclass, _dnssec_ok(request))
+        return (str(q.qname).lower(), q.qtype, q.qclass, _dnssec_ok(request), group_id)
 
 
 _cache = DNSCache()

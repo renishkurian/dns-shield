@@ -17,6 +17,7 @@ class LogExclusionManager:
     def __init__(self):
         self.exact_exclusions = {}      # clean_domain -> rule_id
         self.wildcard_exclusions = []   # [(clean_suffix, rule_id), ...]
+        self.wildcard_index = {}        # clean_suffix -> rule_id (fast lookup)
         self.regex_exclusions = []      # [(compiled_regex, rule_id), ...]
         self.loaded = False
         self.reload()
@@ -48,6 +49,10 @@ class LogExclusionManager:
             with self._lock:
                 self.exact_exclusions = exact
                 self.wildcard_exclusions = wildcard
+                index = {}
+                for suffix, rid in wildcard:
+                    index.setdefault(suffix, rid)
+                self.wildcard_index = index
                 self.regex_exclusions = regex
                 self.loaded = True
 
@@ -59,51 +64,44 @@ class LogExclusionManager:
             logger.error(f"Error loading log exclusions: {e}")
 
     def is_excluded(self, domain: str) -> bool:
-        """Check if a domain matches any active exclusion rule."""
+        """Check if a domain matches any active exclusion rule.
+
+        Runs on every DNS query, so it reads the rule tables without taking the
+        lock (reload() swaps whole objects atomically) and walks the domain's
+        parent labels against a dict instead of scanning every wildcard rule.
+        """
         if not domain:
+            return False
+        exact = self.exact_exclusions
+        wildcards = self.wildcard_index
+        regexes = self.regex_exclusions
+        if not exact and not wildcards and not regexes:
             return False
         clean = domain.strip().lower().rstrip('.')
 
-        matched_id = None
-        with self._lock:
-            # 1. Exact match
-            if clean in self.exact_exclusions:
-                matched_id = self.exact_exclusions[clean]
-
-            # 2. Wildcard match (e.g. cursor.sh matches cursor.sh and api2.cursor.sh)
-            if not matched_id:
-                for w, rid in self.wildcard_exclusions:
-                    if clean == w or clean.endswith('.' + w):
-                        matched_id = rid
-                        break
-
-            # 3. Regex match
-            if not matched_id:
-                for r, rid in self.regex_exclusions:
-                    if r.search(clean):
-                        matched_id = rid
-                        break
+        matched_id = exact.get(clean)
+        if matched_id is None and wildcards:
+            # e.g. cursor.sh matches cursor.sh and api2.cursor.sh
+            label = clean
+            while True:
+                matched_id = wildcards.get(label)
+                if matched_id is not None:
+                    break
+                dot = label.find('.')
+                if dot < 0:
+                    break
+                label = label[dot + 1:]
+        if matched_id is None:
+            for r, rid in regexes:
+                if r.search(clean):
+                    matched_id = rid
+                    break
 
         if matched_id is not None:
-            self._bump_hit_async(matched_id)
+            from dns_proxy import hit_counters
+            hit_counters.bump_exclusion(matched_id)
             return True
-
         return False
-
-    def _bump_hit_async(self, rule_id: int):
-        """Asynchronously update rule hit counter."""
-        def _do():
-            try:
-                from django.db.models import F
-                from django.utils import timezone
-                from dns.models import LogExcludedDomain
-                LogExcludedDomain.objects.filter(pk=rule_id).update(
-                    hit_count=F('hit_count') + 1,
-                    last_hit=timezone.now()
-                )
-            except Exception:
-                pass
-        threading.Thread(target=_do, daemon=True).start()
 
 
 _manager = None

@@ -126,12 +126,17 @@ async def run_gravity_update():
                 # Bulk upsert in sync context
                 @sync_to_async
                 def save_domains(adlist_obj, domain_set):
-                    GravityDomain.objects.filter(adlist=adlist_obj).delete()
-                    GravityDomain.objects.bulk_create(
-                        [GravityDomain(domain=d, adlist=adlist_obj) for d in domain_set],
-                        batch_size=10000,
-                        ignore_conflicts=True
-                    )
+                    from django.db import transaction
+                    # One transaction per list: SQLite otherwise commits (and
+                    # fsyncs) every 10k-row batch, and readers would briefly
+                    # see the list half-deleted.
+                    with transaction.atomic():
+                        GravityDomain.objects.filter(adlist=adlist_obj).delete()
+                        GravityDomain.objects.bulk_create(
+                            (GravityDomain(domain=d, adlist=adlist_obj) for d in domain_set),
+                            batch_size=10000,
+                            ignore_conflicts=True
+                        )
                     adlist_obj.domain_count = len(domain_set)
                     adlist_obj.last_updated = dj_timezone.now()
                     adlist_obj.last_error = ''
@@ -163,11 +168,13 @@ async def run_gravity_update():
         )
 
         # 3. Reload matcher cache
-        from dns_proxy.matcher import get_matcher
-        matcher = get_matcher()
-        await sync_to_async(matcher.reload)()
+        # Signal the DNS proxy process (it polls the reload token). This used to
+        # call matcher.reload() here, which only rebuilt the *web* process's
+        # copy — the running proxy kept the old gravity set until restart.
+        from dns_proxy.matcher import request_reload
+        await sync_to_async(request_reload)()
         await broadcast(
-            f"Gravity update complete. {total_domains:,} total fetched, {all_unique_count:,} unique domains loaded. Proxy cache reloaded.",
+            f"Gravity update complete. {total_domains:,} total fetched, {all_unique_count:,} unique domains loaded. DNS proxy reload signalled.",
             level='success'
         )
 

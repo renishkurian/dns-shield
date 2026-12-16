@@ -6,16 +6,20 @@ and writes to SQLite in batches, keeping DNS resolution <2ms latency.
 import threading
 import queue
 import logging
-from datetime import datetime, timezone
 
 logger = logging.getLogger('dns_proxy')
 
 _queue: queue.Queue = queue.Queue(maxsize=50000)
 _worker_thread: threading.Thread | None = None
 _stop_event = threading.Event()
+_start_lock = threading.Lock()
 
-BATCH_SIZE = 100
+BATCH_SIZE = 500
 FLUSH_INTERVAL = 2.0  # seconds
+
+
+_FIELDS = ('domain', 'client_ip', 'status', 'query_type', 'matched_rule',
+           'response_time_ms', 'resolved_ip', 'resolved_by', 'dnssec_status', 'ttl')
 
 
 def _worker():
@@ -29,13 +33,18 @@ def _worker():
         try:
             entry = _queue.get(timeout=FLUSH_INTERVAL)
             batch.append(entry)
+            # Drain whatever is already waiting without blocking, so a burst is
+            # written as one transaction instead of many tiny ones.
+            while len(batch) < BATCH_SIZE:
+                try:
+                    batch.append(_queue.get_nowait())
+                except queue.Empty:
+                    break
             if len(batch) >= BATCH_SIZE:
-                _flush(QueryLog, batch)
-                batch = []
+                batch = _flush_or_keep(QueryLog, batch)
         except queue.Empty:
             if batch:
-                _flush(QueryLog, batch)
-                batch = []
+                batch = _flush_or_keep(QueryLog, batch)
 
     # Final flush on shutdown
     while not _queue.empty():
@@ -47,33 +56,57 @@ def _worker():
         _flush(QueryLog, batch)
 
 
-def _flush(QueryLog, batch):
+MAX_RETAINED = 20000  # entries kept in memory while the DB is busy
+
+
+def _flush_or_keep(QueryLog, batch):
+    """Write batch; if the DB is temporarily locked (e.g. a gravity update is
+    rewriting the adlist table) keep it and retry on the next cycle instead of
+    dropping it. Returns the batch still pending (empty on success)."""
+    if _flush(QueryLog, batch):
+        return []
+    if len(batch) > MAX_RETAINED:
+        logger.error(f"QueryLog: DB unavailable, dropping {len(batch)} entries")
+        return []
+    _stop_event.wait(1.0)
+    return batch
+
+
+def _flush(QueryLog, batch) -> bool:
+    from django.db import close_old_connections, OperationalError
+    close_old_connections()
     try:
-        QueryLog.objects.bulk_create(batch, batch_size=500, ignore_conflicts=True)
-        
-        # Phase 24: Check for malware/threat hits in the batch
-        from dns.alerts import notify_event
-        import asyncio
-        for entry in batch:
-            if entry.status == 'blocked_ai':
-                msg = f"Threat detected! Blocked {entry.domain} from {entry.client_ip} via AI Heuristics."
-                try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
-                        loop.create_task(notify_event('malware_hit', msg, {'domain': entry.domain, 'client': entry.client_ip}))
-                    else:
-                        asyncio.run(notify_event('malware_hit', msg, {'domain': entry.domain, 'client': entry.client_ip}))
-                except Exception:
-                    pass
+        objs = [QueryLog(**dict(zip(_FIELDS, row))) for row in batch]
+        QueryLog.objects.bulk_create(objs, batch_size=500)
+    except OperationalError as exc:
+        logger.warning(f"QueryLog flush deferred ({len(batch)} entries): {exc}")
+        return False
     except Exception as exc:
-        logger.error(f"QueryLog flush error: {exc}")
+        logger.error(f"QueryLog flush error ({len(batch)} entries dropped): {exc}")
+        return True
+
+    # Phase 24: alert on malware/threat hits in the batch (one alert per domain+client)
+    threats = {(row[0], row[1]) for row in batch if row[2] == 'blocked_ai'}
+    if threats:
+        import asyncio
+        from dns.alerts import notify_event
+        for domain, client in threats:
+            msg = f"Threat detected! Blocked {domain} from {client} via AI Heuristics."
+            try:
+                asyncio.run(notify_event('malware_hit', msg, {'domain': domain, 'client': client}))
+            except Exception:
+                pass
+    return True
 
 
 def start():
     global _worker_thread
-    _stop_event.clear()
-    _worker_thread = threading.Thread(target=_worker, name='dns-logger', daemon=True)
-    _worker_thread.start()
+    with _start_lock:
+        if _worker_thread is not None and _worker_thread.is_alive():
+            return
+        _stop_event.clear()
+        _worker_thread = threading.Thread(target=_worker, name='dns-logger', daemon=True)
+        _worker_thread.start()
     logger.info("DNS logger worker started")
 
 
@@ -86,28 +119,18 @@ def stop():
 def log_query(domain: str, client_ip: str, status: str, query_type: str,
               matched_rule: str = '', response_time_ms: float = 0,
               resolved_ip: str | None = None, resolved_by: str = '',
-              dnssec_status: str = 'N/A', ttl: int = 0):
+              dnssec_status: str = 'N/A', ttl: int = 0, check_exclusions: bool = True):
     """Enqueue a query log entry (non-blocking)."""
-    try:
+    if check_exclusions:
         from dns_proxy.log_exclusions import is_domain_log_excluded
         if is_domain_log_excluded(domain):
             return
-
-        from dns.models import QueryLog
-        entry = QueryLog(
-            domain=domain,
-            client_ip=client_ip,
-            status=status,
-            query_type=query_type,
-            matched_rule=matched_rule,
-            response_time_ms=response_time_ms,
-            resolved_ip=resolved_ip,
-            resolved_by=resolved_by,
-            dnssec_status=dnssec_status,
-            ttl=ttl,
-        )
-        _queue.put_nowait(entry)
+    # Started lazily so in-process resolvers (e.g. the web DoH endpoint) also
+    # get their entries written instead of filling the queue forever.
+    if _worker_thread is None or not _worker_thread.is_alive():
+        start()
+    try:
+        _queue.put_nowait((domain, client_ip, status, query_type, matched_rule or '',
+                           response_time_ms, resolved_ip, resolved_by, dnssec_status, ttl))
     except queue.Full:
         logger.warning("QueryLog queue full — dropping entry")
-    except Exception as exc:
-        logger.error(f"log_query error: {exc}")

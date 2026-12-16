@@ -171,6 +171,38 @@ def _get_role(user):
 
 # ─── STATS ────────────────────────────────────────────────────────────────────
 
+BLOCKED_STATUSES = ['blocked_pattern', 'blocked_domain', 'blocked_list', 'blocked_ai', 'blocked_client']
+STATS_CACHE_TTL = 15  # seconds
+
+
+def _cached_stats(ttl=STATS_CACHE_TTL):
+    """Cache a stats GET response in Redis for a few seconds.
+
+    The dashboard fires ~7 aggregate queries over the whole QueryLog window on
+    every load/refresh (and every open tab does it again). Results that are a
+    few seconds old are fine there, and SQLite stays free for the DNS logger.
+    """
+    def decorator(get):
+        def wrapper(self, request, *args, **kwargs):
+            from django.core.cache import cache
+            key = f"stats:{type(self).__name__}:{request.get_full_path()}"
+            try:
+                data = cache.get(key)
+            except Exception:
+                data = None
+            if data is not None:
+                return Response(data)
+            response = get(self, request, *args, **kwargs)
+            if response.status_code == 200:
+                try:
+                    cache.set(key, response.data, ttl)
+                except Exception:
+                    pass
+            return response
+        return wrapper
+    return decorator
+
+
 def _get_since(request):
     """Helper to get 'since' timestamp from query params."""
     try:
@@ -184,14 +216,19 @@ def _get_since(request):
 
 
 class StatsSummaryView(APIView):
+    @_cached_stats()
     def get(self, request):
         from dns.models import SystemSetting
         since = _get_since(request)
-        qs = QueryLog.objects.filter(timestamp__gte=since)
-        total = qs.count()
-        blocked = qs.filter(status__in=['blocked_pattern', 'blocked_domain', 'blocked_list', 'blocked_ai', 'blocked_client']).count()
-        avg_latency = qs.aggregate(a=Avg('response_time_ms'))['a'] or 0
-        
+        agg = QueryLog.objects.filter(timestamp__gte=since).aggregate(
+            total=Count('id'),
+            blocked=Count('id', filter=Q(status__in=BLOCKED_STATUSES)),
+            avg_latency=Avg('response_time_ms'),
+        )
+        total = agg['total'] or 0
+        blocked = agg['blocked'] or 0
+        avg_latency = agg['avg_latency'] or 0
+
         # Total domains on adlists (gravity)
         grav = SystemSetting.objects.filter(key='gravity_unique_count').first()
         total_gravity = int(grav.value) if grav else 0
@@ -206,35 +243,39 @@ class StatsSummaryView(APIView):
 
 
 class StatsHourlyView(APIView):
+    @_cached_stats()
     def get(self, request):
+        from django.db.models.functions import ExtractHour, TruncDate
         since = _get_since(request)
         qs = QueryLog.objects.filter(timestamp__gte=since)
-        data = {}
-        # For long ranges, group by day instead of hour
         r = request.query_params.get('range', '24h')
-        group_field = 'timestamp__day' if r in ['7d', '30d', 'all'] else 'timestamp__hour'
-        
-        for entry in qs.values(group_field, 'status').annotate(count=Count('id')):
-            val = entry[group_field]
-            if r in ['7d', '30d', 'all']:
-                # Get first match to find the actual date
-                first = qs.filter(**{group_field: val}).first()
-                label = first.timestamp.strftime('%b %d') if first else str(val)
-            else:
-                label = f"{val:02d}:00"
-            
+        by_day = r in ['7d', '30d', 'all']
+        data = {}
+        if by_day:
+            # Group by calendar date (was day-of-month plus one extra query per
+            # bucket to find a label, and merged e.g. Nov 16 with Dec 16).
+            rows = qs.annotate(bucket=TruncDate('timestamp')).values('bucket', 'status').annotate(count=Count('id'))
+        else:
+            rows = qs.annotate(bucket=ExtractHour('timestamp')).values('bucket', 'status').annotate(count=Count('id'))
+
+        for entry in rows:
+            val = entry['bucket']
+            if val is None:
+                continue
             if val not in data:
-                data[val] = {'label': label, 'allowed': 0, 'blocked': 0, 'hour': val}
-            
-            if entry['status'] in ('blocked_pattern', 'blocked_domain', 'blocked_list', 'blocked_ai', 'blocked_client'):
+                label = val.strftime('%b %d') if by_day else f"{val:02d}:00"
+                data[val] = {'label': label, 'allowed': 0, 'blocked': 0,
+                             'hour': val.isoformat() if by_day else val}
+            if entry['status'] in BLOCKED_STATUSES:
                 data[val]['blocked'] += entry['count']
             else:
                 data[val]['allowed'] += entry['count']
-        
-        return Response(sorted(data.values(), key=lambda x: x['hour']))
+
+        return Response([data[k] for k in sorted(data)])
 
 
 class StatsTopDomainsView(APIView):
+    @_cached_stats()
     def get(self, request):
         since = _get_since(request)
         data = (
@@ -250,6 +291,7 @@ class StatsTopDomainsView(APIView):
 
 
 class StatsTopAllowedDomainsView(APIView):
+    @_cached_stats()
     def get(self, request):
         since = _get_since(request)
         data = (
@@ -265,6 +307,7 @@ class StatsTopAllowedDomainsView(APIView):
 
 
 class StatsTopClientsView(APIView):
+    @_cached_stats()
     def get(self, request):
         since = _get_since(request)
         data = (
@@ -273,17 +316,13 @@ class StatsTopClientsView(APIView):
             .annotate(count=Count('id'))
             .order_by('-count')[:5]
         )
-        results = []
-        for item in data:
-            try:
-                name = Client.objects.get(ip=item['client_ip']).name
-            except Client.DoesNotExist:
-                name = ''
-            results.append({**item, 'name': name})
-        return Response(results)
+        data = list(data)
+        names = dict(Client.objects.filter(ip__in=[d['client_ip'] for d in data]).values_list('ip', 'name'))
+        return Response([{**item, 'name': names.get(item['client_ip']) or ''} for item in data])
 
 
 class StatsQueryTypesView(APIView):
+    @_cached_stats()
     def get(self, request):
         since = _get_since(request)
         data = (
@@ -296,6 +335,7 @@ class StatsQueryTypesView(APIView):
 
 
 class StatsUpstreamServersView(APIView):
+    @_cached_stats()
     def get(self, request):
         since = _get_since(request)
         data = (
@@ -2161,26 +2201,30 @@ class SystemStatusView(APIView):
         ).count()
 
         # Modules operational status & block counts
-        from dns_proxy.matcher import get_matcher
         from django.db.models import Count, Q
+        from django.core.cache import cache as dj_cache
         try:
-            db_counts = QueryLog.objects.aggregate(
-                cname_total=Count('id', filter=Q(resolved_by__icontains='CNAME Uncloaking') | Q(matched_rule__startswith='CNAME')),
-                canary_total=Count('id', filter=Q(resolved_by__icontains='Canary') | Q(matched_rule__startswith='Canary')),
-                dga_total=Count('id', filter=Q(status='blocked_ai') | Q(resolved_by__icontains='Blocked (AI)')),
-                adblock_total=Count('id', filter=Q(resolved_by__icontains='Adblock') | Q(matched_rule__startswith='Adblock:')),
-                rebinding_total=Count('id', filter=Q(resolved_by__icontains='DNS Rebinding') | Q(matched_rule__icontains='DNS Rebinding')),
-                https_ech_total=Count('id', filter=Q(resolved_by__icontains='ECH Guard') | Q(matched_rule__icontains='ECH Guard')),
-                rate_limit_total=Count('id', filter=Q(resolved_by__icontains='Rate Limit') | Q(matched_rule__icontains='Rate Limit')),
-                cname_24h=Count('id', filter=(Q(resolved_by__icontains='CNAME Uncloaking') | Q(matched_rule__startswith='CNAME')) & Q(timestamp__gte=since_24h)),
-                canary_24h=Count('id', filter=(Q(resolved_by__icontains='Canary') | Q(matched_rule__startswith='Canary')) & Q(timestamp__gte=since_24h)),
-                dga_24h=Count('id', filter=(Q(status='blocked_ai') | Q(resolved_by__icontains='Blocked (AI)')) & Q(timestamp__gte=since_24h)),
-                adblock_24h=Count('id', filter=(Q(resolved_by__icontains='Adblock') | Q(matched_rule__startswith='Adblock:')) & Q(timestamp__gte=since_24h)),
-                rebinding_24h=Count('id', filter=(Q(resolved_by__icontains='DNS Rebinding') | Q(matched_rule__icontains='DNS Rebinding')) & Q(timestamp__gte=since_24h)),
-                https_ech_24h=Count('id', filter=(Q(resolved_by__icontains='ECH Guard') | Q(matched_rule__icontains='ECH Guard')) & Q(timestamp__gte=since_24h)),
-                rate_limit_24h=Count('id', filter=(Q(resolved_by__icontains='Rate Limit') | Q(matched_rule__icontains='Rate Limit')) & Q(timestamp__gte=since_24h)),
-            )
-            modules_info = get_matcher().get_modules_info(db_counts=db_counts)
+            # Full-table LIKE scans over QueryLog — cache for 2 minutes.
+            db_counts = dj_cache.get('stats:module_db_counts')
+            if db_counts is None:
+                db_counts = QueryLog.objects.aggregate(
+                    cname_total=Count('id', filter=Q(resolved_by__icontains='CNAME Uncloaking') | Q(matched_rule__startswith='CNAME')),
+                    canary_total=Count('id', filter=Q(resolved_by__icontains='Canary') | Q(matched_rule__startswith='Canary')),
+                    dga_total=Count('id', filter=Q(status='blocked_ai') | Q(resolved_by__icontains='Blocked (AI)')),
+                    adblock_total=Count('id', filter=Q(resolved_by__icontains='Adblock') | Q(matched_rule__startswith='Adblock:')),
+                    rebinding_total=Count('id', filter=Q(resolved_by__icontains='DNS Rebinding') | Q(matched_rule__icontains='DNS Rebinding')),
+                    https_ech_total=Count('id', filter=Q(resolved_by__icontains='ECH Guard') | Q(matched_rule__icontains='ECH Guard')),
+                    rate_limit_total=Count('id', filter=Q(resolved_by__icontains='Rate Limit') | Q(matched_rule__icontains='Rate Limit')),
+                    cname_24h=Count('id', filter=(Q(resolved_by__icontains='CNAME Uncloaking') | Q(matched_rule__startswith='CNAME')) & Q(timestamp__gte=since_24h)),
+                    canary_24h=Count('id', filter=(Q(resolved_by__icontains='Canary') | Q(matched_rule__startswith='Canary')) & Q(timestamp__gte=since_24h)),
+                    dga_24h=Count('id', filter=(Q(status='blocked_ai') | Q(resolved_by__icontains='Blocked (AI)')) & Q(timestamp__gte=since_24h)),
+                    adblock_24h=Count('id', filter=(Q(resolved_by__icontains='Adblock') | Q(matched_rule__startswith='Adblock:')) & Q(timestamp__gte=since_24h)),
+                    rebinding_24h=Count('id', filter=(Q(resolved_by__icontains='DNS Rebinding') | Q(matched_rule__icontains='DNS Rebinding')) & Q(timestamp__gte=since_24h)),
+                    https_ech_24h=Count('id', filter=(Q(resolved_by__icontains='ECH Guard') | Q(matched_rule__icontains='ECH Guard')) & Q(timestamp__gte=since_24h)),
+                    rate_limit_24h=Count('id', filter=(Q(resolved_by__icontains='Rate Limit') | Q(matched_rule__icontains='Rate Limit')) & Q(timestamp__gte=since_24h)),
+                )
+                dj_cache.set('stats:module_db_counts', db_counts, 120)
+            modules_info = _modules_info(db_counts)
         except Exception:
             modules_info = {
                 'adblock_installed': False,
@@ -2223,6 +2267,25 @@ class SystemStatusView(APIView):
             'blocked_queries_24h': blocked_24h,
             'modules_info': modules_info,
         })
+
+
+def _modules_info(db_counts: dict) -> dict:
+    """Module status for the UI without building a matcher in the web process.
+
+    Prefer the live snapshot the DNS proxy publishes (real adblock state and
+    in-memory hit counters); fall back to a matcher this process already has,
+    and only build one as a last resort.
+    """
+    from dns_proxy import runtime_stats
+    from dns_proxy.matcher import loaded_matcher, get_matcher
+    live = runtime_stats.read()
+    if live and live.get('modules_info'):
+        info = live['modules_info']
+        for key, counts in info.get('counts', {}).items():
+            counts['total'] = max(counts.get('total', 0), db_counts.get(f'{key}_total', 0))
+            counts['24h'] = db_counts.get(f'{key}_24h', 0)
+        return info
+    return (loaded_matcher() or get_matcher()).get_modules_info(db_counts=db_counts)
 
 
 class SystemDiagnosticsView(APIView):
@@ -2318,9 +2381,9 @@ class SystemReloadProxyView(APIView):
     permission_classes = [IsAdminRole]
 
     def post(self, request):
-        from dns_proxy.matcher import get_matcher
-        matcher = get_matcher()
-        matcher.reload()
+        # Was get_matcher().reload(), which only rebuilt the web process's copy;
+        # the real DNS proxy never saw it. Bump the shared token instead.
+        _reload_matcher()
         return Response({'ok': True})
 
 
@@ -2715,7 +2778,71 @@ class SystemHealthView(APIView):
             health['db_size_mb'] = 0
 
         health['total_queries'] = QueryLog.objects.count()
+
+        # SQLite internals: how much of the file is free pages (reclaimable by
+        # "Optimize database") and which journal mode is active.
+        try:
+            from django.db import connection
+            with connection.cursor() as cur:
+                page_size = cur.execute('PRAGMA page_size').fetchone()[0]
+                free_pages = cur.execute('PRAGMA freelist_count').fetchone()[0]
+                journal = cur.execute('PRAGMA journal_mode').fetchone()[0]
+            health['db_reclaimable_mb'] = round(page_size * free_pages / 1e6, 1)
+            health['db_journal_mode'] = journal
+        except Exception:
+            health['db_reclaimable_mb'] = None
+            health['db_journal_mode'] = None
+        health['db_maintenance'] = _db_maintenance_state()
+
+        from dns_proxy import runtime_stats
+        health['dns_engine'] = runtime_stats.read()
         return Response(health)
+
+
+_db_maintenance = {'running': False, 'last_run': None, 'last_result': None}
+
+
+def _db_maintenance_state():
+    return dict(_db_maintenance)
+
+
+class SystemDbMaintenanceView(APIView):
+    """POST: checkpoint the WAL, VACUUM (returns free pages to the disk) and
+    refresh the query planner statistics. Runs in the background; the DNS
+    proxy keeps resolving and its log writer retries while the DB is busy."""
+    permission_classes = [IsAdminRole]
+
+    def get(self, request):
+        return Response(_db_maintenance_state())
+
+    def post(self, request):
+        import threading as _threading
+        from dns.db_maintenance import run_maintenance
+        if _db_maintenance['running']:
+            return Response({'ok': False, 'error': 'Maintenance already running'}, status=409)
+        _db_maintenance['running'] = True
+
+        def _run():
+            try:
+                _db_maintenance['last_result'] = run_maintenance()
+            except Exception as exc:
+                _db_maintenance['last_result'] = {'ok': False, 'error': str(exc)}
+            finally:
+                _db_maintenance['last_run'] = dj_timezone.now().isoformat()
+                _db_maintenance['running'] = False
+
+        _threading.Thread(target=_run, name='db-maintenance', daemon=True).start()
+        return Response({'ok': True, 'message': 'Database optimisation started.'})
+
+
+class SystemProxyStatsView(APIView):
+    """Live DNS engine metrics published by the proxy process."""
+    def get(self, request):
+        from dns_proxy import runtime_stats
+        data = runtime_stats.read()
+        if data is None:
+            return Response({'available': False})
+        return Response({'available': True, **data})
 
 
 # ─── HISTORICAL STATS ──────────────────────────────────────────────────────────
@@ -3355,23 +3482,12 @@ def _reload_matcher():
 
     The web process (Daphne) and DNS proxy are separate processes. Bump a
     shared version token so the proxy picks up new rules on its next poll,
-    and also reload locally for in-process Test APIs.
+    and rebuild the web process's own matcher (used by the Test/DoH APIs) in
+    the background so the request returns immediately.
     """
     try:
-        import time
-        from dns.models import SystemSetting
-        SystemSetting.objects.update_or_create(
-            key='matcher_reload_token',
-            defaults={
-                'value': str(time.time()),
-                'description': 'Bump to signal DNS proxy to reload rules',
-            },
-        )
-    except Exception:
-        pass
-    try:
-        from dns_proxy.matcher import get_matcher
-        get_matcher().reload()
+        from dns_proxy.matcher import request_reload
+        request_reload()
     except Exception:
         pass
     try:

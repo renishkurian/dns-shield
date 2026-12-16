@@ -1,7 +1,65 @@
 import React, { useEffect, useState } from 'react'
 import PropTypes from 'prop-types'
 import Layout from '../../components/Layout'
-import { HardDrive, Cpu, MemoryStick, Clock, Database, Server, Thermometer, RefreshCw } from 'lucide-react'
+import { HardDrive, Cpu, MemoryStick, Clock, Database, Server, Thermometer, RefreshCw, Zap, Wrench } from 'lucide-react'
+
+function getCsrf() {
+  return document.cookie.split(';').find(c => c.trim().startsWith('csrftoken='))?.split('=')[1] ?? ''
+}
+
+function fmtSeconds(sec) {
+  if (sec == null) return '—'
+  const d = Math.floor(sec / 86400)
+  const h = Math.floor((sec % 86400) / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  return [d && `${d}d`, (d || h) && `${h}h`, `${m}m`].filter(Boolean).join(' ')
+}
+
+function Row({ label, value, valueClass = 'text-white' }) {
+  return (
+    <div className="flex justify-between">
+      <span className="text-slate-500">{label}</span>
+      <span className={`${valueClass} font-mono`}>{value}</span>
+    </div>
+  )
+}
+Row.propTypes = { label: PropTypes.string, value: PropTypes.node, valueClass: PropTypes.string }
+
+function DnsEngineCard({ engine }) {
+  if (!engine) {
+    return (
+      <div className="card">
+        <h3 className="font-semibold text-white text-sm mb-4 flex items-center gap-2">
+          <Zap size={16} className="text-yellow-400" /> DNS Engine
+        </h3>
+        <p className="text-sm text-slate-500">The DNS proxy is not publishing live metrics (stopped, or Redis unavailable).</p>
+      </div>
+    )
+  }
+  const c = engine.cache || {}
+  const p = engine.prefetch || {}
+  return (
+    <div className="card">
+      <h3 className="font-semibold text-white text-sm mb-4 flex items-center gap-2">
+        <Zap size={16} className="text-yellow-400" /> DNS Engine
+      </h3>
+      <div className="space-y-3 text-sm">
+        <Row label="Proxy uptime" value={fmtSeconds(engine.uptime_seconds)} />
+        <Row label="Queries / second (1 min)" value={engine.queries_per_second} />
+        <Row label="Queries since start" value={engine.queries_total?.toLocaleString()} />
+        <Row label="Cache hit ratio" value={`${c.hit_ratio ?? 0}%`} valueClass="text-green-400" />
+        <GaugeBar percent={c.hit_ratio ?? 0} color="green" />
+        <Row label="Cache entries" value={`${(c.size ?? 0).toLocaleString()} / ${(c.max_size ?? 0).toLocaleString()}`} />
+        <Row label="Prefetched before expiry" value={(p.refreshed ?? 0).toLocaleString()} />
+        <Row label="Gravity domains (in memory)" value={engine.gravity_domains?.toLocaleString() ?? '—'} />
+        <Row label="Proxy memory (RSS)" value={engine.rss_mb != null ? `${engine.rss_mb} MB` : '—'} />
+        <Row label="Pending log writes" value={engine.log_queue_depth ?? 0}
+             valueClass={engine.log_queue_depth > 1000 ? 'text-yellow-400' : 'text-white'} />
+      </div>
+    </div>
+  )
+}
+DnsEngineCard.propTypes = { engine: PropTypes.object }
 
 function GaugeBar({ percent, color = 'brand' }) {
   const colors = {
@@ -52,6 +110,35 @@ function fmt(uptime) {
 export default function SystemHealth({ user }) {
   const [health, setHealth] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [optimizing, setOptimizing] = useState(false)
+  const [optMsg, setOptMsg] = useState('')
+
+  const optimizeDb = async () => {
+    setOptimizing(true)
+    setOptMsg('Optimizing… this can take a minute on a large database.')
+    try {
+      const res = await fetch('/api/system/db-maintenance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) { setOptMsg(data.error || data.detail || 'Failed to start'); setOptimizing(false); return }
+      // Poll until done
+      for (;;) {
+        await new Promise(r => setTimeout(r, 3000))
+        const st = await fetch('/api/system/db-maintenance').then(r => r.json()).catch(() => null)
+        if (st && !st.running) {
+          const r = st.last_result || {}
+          setOptMsg(r.ok ? `Done in ${r.seconds}s — ${r.size_before_mb} MB → ${r.size_after_mb} MB` : `Failed: ${r.error || 'unknown error'}`)
+          break
+        }
+      }
+      load()
+    } catch (e) {
+      setOptMsg(String(e))
+    }
+    setOptimizing(false)
+  }
 
   const load = async () => {
     setLoading(true)
@@ -132,6 +219,21 @@ export default function SystemHealth({ user }) {
                   <span className="text-slate-500">Total queries stored</span>
                   <span className="text-white font-mono">{health.total_queries?.toLocaleString()}</span>
                 </div>
+                {health.db_journal_mode && (
+                  <Row label="Journal mode" value={health.db_journal_mode.toUpperCase()} />
+                )}
+                {health.db_reclaimable_mb != null && (
+                  <Row label="Reclaimable space" value={`${health.db_reclaimable_mb} MB`}
+                       valueClass={health.db_reclaimable_mb > 100 ? 'text-yellow-400' : 'text-white'} />
+                )}
+                {user?.role === 'admin' ? (
+                  <div className="pt-2">
+                    <button onClick={optimizeDb} className="btn-ghost" disabled={optimizing}>
+                      <Wrench size={14} className={optimizing ? 'animate-spin' : ''} /> Optimize database
+                    </button>
+                    {optMsg && <p className="text-xs text-slate-500 mt-2">{optMsg}</p>}
+                  </div>
+                ) : null}
               </div>
             </div>
 
@@ -152,6 +254,8 @@ export default function SystemHealth({ user }) {
                 <p className="text-xs text-slate-600">{health.memory?.percent}% used</p>
               </div>
             </div>
+
+            <DnsEngineCard engine={health.dns_engine} />
           </div>
         </>
       )}

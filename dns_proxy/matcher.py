@@ -105,6 +105,10 @@ class Matcher:
         self.upstream_mode = 'fallback'
         self.upstream_extra_servers = []
         self.module_hit_counts = defaultdict(int)
+        self.wildcard_block_sets = {}
+        self.wildcard_allow_sets = {}
+        self.cache_prefetch_enabled = True
+        self._adblock_cache = {}
         self.reload()
 
     def reload(self):
@@ -194,8 +198,12 @@ class Matcher:
             new_regex_allows = defaultdict(list)
             new_patterns = defaultdict(list)
 
-            # Load Blocked Domains
-            for d in BlockedDomain.objects.filter(enabled=True):
+            # Load Blocked Domains (rows reused below for the adblock engine)
+            blocked_rows = list(BlockedDomain.objects.filter(enabled=True)
+                                .only('domain', 'block_type', 'group_id'))
+            allowed_rows = list(AllowedDomain.objects.filter(enabled=True)
+                                .only('domain', 'allow_type', 'group_id'))
+            for d in blocked_rows:
                 gid = d.group_id # Django ForeignKey _id field
                 domain = (d.domain or '').strip().lower()
                 if not domain:
@@ -211,7 +219,7 @@ class Matcher:
                         logger.warning(f"Invalid regex block: {d.domain}")
 
             # Load Allowed Domains
-            for d in AllowedDomain.objects.filter(enabled=True):
+            for d in allowed_rows:
                 gid = d.group_id
                 domain = (d.domain or '').strip().lower()
                 if not domain:
@@ -229,9 +237,18 @@ class Matcher:
             # Load Patterns
             for p in Pattern.objects.filter(enabled=True):
                 gid = p.group_id
+                compiled = None
+                if p.pattern_type == 'regex':
+                    try:
+                        compiled = re.compile(p.pattern, re.IGNORECASE)
+                    except re.error:
+                        logger.warning(f"Invalid regex pattern: {p.pattern}")
+                        continue
                 new_patterns[gid].append({
                     'id': p.id,
                     'pattern': p.pattern,
+                    'pattern_lower': (p.pattern or '').lower(),
+                    'compiled': compiled,
                     'pattern_type': p.pattern_type,
                     'name': p.name
                 })
@@ -267,13 +284,13 @@ class Matcher:
             if adblock is not None:
                 try:
                     filter_lines = []
-                    for b in BlockedDomain.objects.filter(enabled=True):
+                    for b in blocked_rows:
                         d = (b.domain or '').strip()
                         if not d:
                             continue
                         if b.block_type == 'wildcard':
                             filter_lines.append(f"||{d}^")
-                    for a in AllowedDomain.objects.filter(enabled=True):
+                    for a in allowed_rows:
                         d = (a.domain or '').strip()
                         if not d:
                             continue
@@ -327,7 +344,26 @@ class Matcher:
                 except Exception as ab_err:
                     logger.warning(f"Adblock engine build skipped: {ab_err}")
 
+            # Wildcards as suffix sets: lookups walk the query's parent labels
+            # (a handful of dict probes) instead of scanning every rule.
+            # suffix -> original rule text (returned as the matched rule, which
+            # is also what the hit counter looks up).
+            def _suffix_index(rules):
+                index = {}
+                for raw in rules:
+                    suffix = raw.lstrip('*').lstrip('.').rstrip('.')
+                    if suffix:
+                        index.setdefault(suffix, raw)
+                return index
+            new_wildcard_block_sets = {gid: _suffix_index(ws) for gid, ws in new_wildcard_blocks.items() if ws}
+            new_wildcard_allow_sets = {gid: _suffix_index(ws) for gid, ws in new_wildcard_allows.items() if ws}
+            cache_prefetch_enabled = settings_dict.get('cache_prefetch', 'true') != 'false'
+
             with self._lock:
+                self.wildcard_block_sets = new_wildcard_block_sets
+                self.wildcard_allow_sets = new_wildcard_allow_sets
+                self.cache_prefetch_enabled = cache_prefetch_enabled
+                self._adblock_cache = {}
                 self.exact_blocks = new_exact_blocks
                 self.wildcard_blocks = new_wildcard_blocks
                 self.regex_blocks = new_regex_blocks
@@ -384,9 +420,10 @@ class Matcher:
         """Access control: check client IP against allow/deny CIDR lists.
         Deny list wins. An empty allow list means "allow everyone not denied".
         """
-        with self._lock:
-            denied = self.access_disallowed_clients
-            allowed = self.access_allowed_clients
+        denied = self.access_disallowed_clients
+        allowed = self.access_allowed_clients
+        if not denied and not allowed:
+            return True
         try:
             ip_obj = ipaddress.ip_address(client_ip)
         except ValueError:
@@ -398,20 +435,36 @@ class Matcher:
             return False
         return True
 
+    # Read paths below run on every DNS query. reload() replaces each rule
+    # table with a brand-new object, so readers just take a reference to the
+    # current table and never need the lock (which used to serialise every
+    # resolver thread on one RLock).
+
+    @staticmethod
+    def _suffix_match(domain_lower: str, suffixes) -> str | None:
+        """Return the wildcard suffix matching domain or one of its parents."""
+        label = domain_lower
+        while True:
+            if label in suffixes:
+                return label
+            dot = label.find('.')
+            if dot < 0:
+                return None
+            label = label[dot + 1:]
+
     def is_allowed(self, domain: str, group_id: int = None) -> bool:
         """Check if domain is explicitly allowed for this group or globally."""
         domain_lower = domain.lower()
-        with self._lock:
-            # Check global allows (None) and group-specific allows
-            for gid in [None, group_id]:
-                if gid not in self.exact_allows and gid not in self.wildcard_allows and gid not in self.regex_allows:
-                    continue
-                if domain_lower in self.exact_allows[gid]:
-                    return True
-                for w in self.wildcard_allows[gid]:
-                    if domain_lower == w or domain_lower.endswith('.' + w):
-                        return True
-                for pattern, _ in self.regex_allows[gid]:
+        exact = self.exact_allows
+        wild = self.wildcard_allow_sets
+        regex = self.regex_allows
+        for gid in (None, group_id) if group_id is not None else (None,):
+            if gid in exact and domain_lower in exact[gid]:
+                return True
+            if gid in wild and self._suffix_match(domain_lower, wild[gid]):
+                return True
+            if gid in regex:
+                for pattern, _ in regex[gid]:
                     if pattern.search(domain):
                         return True
         return False
@@ -419,107 +472,105 @@ class Matcher:
     def match_domain(self, domain: str, group_id: int = None):
         """Return the matched rule string or None."""
         domain_lower = domain.lower()
-        with self._lock:
-            # 1. Check direct domain blocks
-            for gid in [None, group_id]:
-                if gid not in self.exact_blocks and gid not in self.wildcard_blocks and gid not in self.regex_blocks:
-                    continue
-                if domain_lower in self.exact_blocks[gid]:
-                    return domain
-                for w in self.wildcard_blocks[gid]:
-                    if domain_lower == w.lower() or domain_lower.endswith('.' + w.lower()):
-                        return w
-                for pattern, raw in self.regex_blocks[gid]:
+        exact = self.exact_blocks
+        wild = self.wildcard_block_sets
+        regex = self.regex_blocks
+        # 1. Check direct domain blocks
+        for gid in (None, group_id) if group_id is not None else (None,):
+            if gid in exact and domain_lower in exact[gid]:
+                return domain
+            if gid in wild:
+                w = self._suffix_match(domain_lower, wild[gid])
+                if w:
+                    return wild[gid][w]
+            if gid in regex:
+                for pattern, raw in regex[gid]:
                     if pattern.search(domain):
                         return raw
-            
-            # 2. Check App Firewall blocks
-            if group_id in self.app_blocks:
-                blocked_apps = self.app_blocks[group_id]
-                if domain_lower in blocked_apps:
-                    return f"App Firewall: {domain}"
-                # Check parent domains for wildcard-style app blocking
-                parts = domain_lower.split('.')
-                for i in range(1, len(parts)):
-                    parent = '.'.join(parts[i:])
-                    if parent in blocked_apps:
-                        return f"App Firewall: {parent}"
 
+        # 2. Check App Firewall blocks
+        app_blocks = self.app_blocks
+        if group_id in app_blocks:
+            hit = self._suffix_match(domain_lower, app_blocks[group_id])
+            if hit:
+                return f"App Firewall: {domain if hit == domain_lower else hit}"
         return None
 
     def match_pattern(self, domain: str, group_id: int = None):
         """Return (pattern_id, name) tuple or None."""
         domain_lower = domain.lower()
-        with self._lock:
-            for gid in [None, group_id]:
-                if gid not in self.patterns:
-                    continue
-                for p in self.patterns[gid]:
-                    pt = p['pattern_type']
-                    pat = p['pattern']
-                    if pt == 'extension':
-                        if domain_lower.endswith(pat.lower()):
-                            return p['id'], p['name']
-                    elif pt == 'keyword':
-                        if pat.lower() in domain_lower:
-                            return p['id'], p['name']
-                    elif pt == 'regex':
-                        try:
-                            if re.search(pat, domain_lower, re.IGNORECASE):
-                                return p['id'], p['name']
-                        except re.error:
-                            pass
+        patterns = self.patterns
+        for gid in (None, group_id) if group_id is not None else (None,):
+            if gid not in patterns:
+                continue
+            for p in patterns[gid]:
+                pt = p['pattern_type']
+                if pt == 'extension':
+                    if domain_lower.endswith(p['pattern_lower']):
+                        return p['id'], p['name']
+                elif pt == 'keyword':
+                    if p['pattern_lower'] in domain_lower:
+                        return p['id'], p['name']
+                elif pt == 'regex':
+                    if p['compiled'] is not None and p['compiled'].search(domain_lower):
+                        return p['id'], p['name']
         return None
 
     def in_gravity(self, domain: str) -> bool:
         """Gravity check is currently global (domain or any parent label)."""
-        with self._lock:
-            return self.gravity.contains_domain_or_parent(domain)
+        return self.gravity.contains_domain_or_parent(domain)
 
-    def match_adblock(self, domain: str) -> str | None:
-        """Check domain against native Adblock engine if initialized."""
-        with self._lock:
-            engine = self.adblock_engine
+    ADBLOCK_CACHE_MAX = 20000
+
+    def adblock_verdict(self, domain: str):
+        """
+        One adblock-engine evaluation per domain, memoised until the next reload.
+
+        Returns ('block', filter), ('exception', filter) or None. The resolver
+        used to call the engine twice for every allowed query (once for @@
+        exceptions, once for blocks), plus again for every CNAME target.
+        """
+        engine = self.adblock_engine
         if not engine:
             return None
+        domain_clean = (domain or '').strip().lower()
+        cache = self._adblock_cache
         try:
-            domain_clean = (domain or '').strip().lower()
+            return cache[domain_clean]
+        except KeyError:
+            pass
+        verdict = None
+        try:
             res = engine.check_network_urls(
                 url=f"http://{domain_clean}/",
                 source_url="",
                 request_type="other"
             )
             if res.matched:
-                return res.filter or "Adblock Filter"
+                verdict = ('block', res.filter or "Adblock Filter")
+            elif getattr(res, 'exception', None) is not None:
+                verdict = ('exception', res.filter or getattr(res, 'exception', None) or "Adlist Exception")
         except Exception:
-            pass
+            verdict = None
+        if len(cache) >= self.ADBLOCK_CACHE_MAX:
+            cache.clear()
+        cache[domain_clean] = verdict
+        return verdict
+
+    def match_adblock(self, domain: str) -> str | None:
+        """Check domain against native Adblock engine if initialized."""
+        verdict = self.adblock_verdict(domain)
+        return verdict[1] if verdict and verdict[0] == 'block' else None
 
     def is_adlist_exception(self, domain: str) -> str | None:
         """
-        True if an adlist's own @@ exception rule explicitly allows this domain
-        (and nothing with higher precedence, e.g. $important, overrides that).
-        This lets an ad list's own allowlist entries win over the flat
-        gravity/domain-blocklist checks, which have no concept of exceptions.
-        A $important block rule still wins over a plain exception — that case
-        surfaces as res.matched=True and is handled by match_adblock(), not here.
+        Filter text if an adlist's own @@ exception rule explicitly allows this
+        domain (and nothing with higher precedence, e.g. $important, overrides
+        that). A $important block rule still wins over a plain exception — that
+        case surfaces as a 'block' verdict and is handled by match_adblock().
         """
-        with self._lock:
-            engine = self.adblock_engine
-        if not engine:
-            return None
-        try:
-            domain_clean = (domain or '').strip().lower()
-            res = engine.check_network_urls(
-                url=f"http://{domain_clean}/",
-                source_url="",
-                request_type="other"
-            )
-            if not res.matched and getattr(res, 'exception', None) is not None:
-                return res.filter or "Adlist Exception"
-        except Exception:
-            pass
-        return None
-        return None
+        verdict = self.adblock_verdict(domain)
+        return verdict[1] if verdict and verdict[0] == 'exception' else None
 
     def is_dga(self, domain: str) -> bool:
         """
@@ -634,3 +685,59 @@ def get_matcher() -> Matcher:
             if _matcher is None:
                 _matcher = Matcher()
     return _matcher
+
+
+def loaded_matcher() -> Matcher | None:
+    """The process-local matcher if it has been built, without building it."""
+    return _matcher
+
+
+_bg_reload_lock = threading.Lock()
+_bg_reload_pending = threading.Event()
+
+
+def _bg_reload_loop():
+    # Coalesce bursts (e.g. a bulk import firing many saves) into one rebuild.
+    while _bg_reload_pending.is_set():
+        _bg_reload_pending.clear()
+        try:
+            from django.db import close_old_connections
+            close_old_connections()
+            _matcher.reload()
+        except Exception as exc:
+            logger.error(f"Background matcher reload failed: {exc}")
+
+
+def request_reload():
+    """
+    Signal a rules change.
+
+    Bumps the shared `matcher_reload_token` that the DNS proxy process polls,
+    and — only if this process has its own matcher (the web process uses one
+    for the test/DoH APIs) — rebuilds it in a background thread instead of
+    blocking the HTTP request for the several seconds a full gravity +
+    adblock-engine rebuild takes on a Pi.
+    """
+    import time
+    try:
+        from dns.models import SystemSetting
+        SystemSetting.objects.update_or_create(
+            key='matcher_reload_token',
+            defaults={
+                'value': str(time.time()),
+                'description': 'Bump to signal DNS proxy to reload rules',
+            },
+        )
+    except Exception as exc:
+        logger.error(f"Could not bump matcher reload token: {exc}")
+
+    if _matcher is None:
+        return
+    _bg_reload_pending.set()
+    if _bg_reload_lock.acquire(blocking=False):
+        def _run():
+            try:
+                _bg_reload_loop()
+            finally:
+                _bg_reload_lock.release()
+        threading.Thread(target=_run, name='matcher-reload', daemon=True).start()

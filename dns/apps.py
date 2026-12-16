@@ -7,6 +7,10 @@ class DnsConfig(AppConfig):
     name = 'dns'
 
     def ready(self):
+        # SQLite WAL + pragmas for every connection (web and proxy processes).
+        from config.db_tuning import install as install_db_tuning
+        install_db_tuning()
+
         # Start under Daphne/production and runserver child; skip migrate etc.
         from .scheduler import should_start_on_ready, start_scheduler
         if not should_start_on_ready():

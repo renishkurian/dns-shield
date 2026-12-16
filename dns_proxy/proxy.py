@@ -7,10 +7,27 @@ import threading
 import logging
 import asyncio
 import ipaddress
+import queue
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+
 import dnslib
-from dnslib.server import DNSServer, BaseResolver, DNSHandler
+from dnslib.server import DNSServer, BaseResolver, DNSHandler, DNSLogger
+
+from dns_proxy import cache, dns_logger, forwarder, hit_counters, runtime_stats
+from dns_proxy.local_dns import get_local_dns
+from dns_proxy.log_exclusions import is_domain_log_excluded
 
 logger = logging.getLogger('dns_proxy')
+
+
+
+def is_shield_active() -> bool:
+    # Imported lazily: dns.shield needs a configured Django app registry.
+    from dns.shield import is_shield_active as _active
+    return _active()
+
 
 # Canary domains to disable DoH and Apple iCloud Private Relay, forcing local DNS proxy usage
 CANARY_DOMAINS = {
@@ -19,23 +36,40 @@ CANARY_DOMAINS = {
     'mask-h2.icloud.com',           # Apple iCloud Private Relay canary (HTTP/2)
 }
 
-_rate_limiter = {}
+_BLOCKED_STATUSES = ('blocked_pattern', 'blocked_domain', 'blocked_list', 'blocked_ai', 'blocked_client')
+
+# ─── Per-client rate limiting ────────────────────────────────────────────────
+# Sliding window kept as a deque per client: O(1) amortised per query instead
+# of rebuilding a list of up to `limit` timestamps on every lookup.
+
+RATE_LIMIT = 300
+RATE_WINDOW_SEC = 5.0
+
+_rate_limiter: dict[str, deque] = {}
 _rate_limiter_lock = threading.Lock()
+_rate_limiter_last_sweep = 0.0
 
 
-def _check_rate_limit(client_ip: str, limit: int = 300, window_sec: float = 5.0) -> bool:
+def _check_rate_limit(client_ip: str, limit: int = RATE_LIMIT, window_sec: float = RATE_WINDOW_SEC) -> bool:
     """Return True if request is allowed, False if client rate limit exceeded."""
+    global _rate_limiter_last_sweep
     now = time.monotonic()
+    cutoff = now - window_sec
     with _rate_limiter_lock:
-        timestamps = _rate_limiter.get(client_ip, [])
-        cutoff = now - window_sec
-        timestamps = [t for t in timestamps if t > cutoff]
-        if len(timestamps) >= limit:
-            _rate_limiter[client_ip] = timestamps
-            return False
-        timestamps.append(now)
-        _rate_limiter[client_ip] = timestamps
-        return True
+        dq = _rate_limiter.get(client_ip)
+        if dq is None:
+            dq = _rate_limiter[client_ip] = deque()
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        allowed = len(dq) < limit
+        if allowed:
+            dq.append(now)
+        # Drop idle clients once a minute so the dict can't grow forever.
+        if now - _rate_limiter_last_sweep > 60:
+            _rate_limiter_last_sweep = now
+            for ip in [ip for ip, q in _rate_limiter.items() if not q or q[-1] <= cutoff]:
+                del _rate_limiter[ip]
+        return allowed
 
 
 def _block_reply(request: dnslib.DNSRecord, mode: str, matcher=None) -> dnslib.DNSRecord:
@@ -66,11 +100,10 @@ def _forward(matcher, request: dnslib.DNSRecord, up_host: str, up_port: int):
     Tor-routed clients (up_host == TOR_DNS_HOST) always go straight through
     the single Tor resolver, bypassing the extra-server list.
     """
-    from dns_proxy import forwarder
-    extra = list(getattr(matcher, 'upstream_extra_servers', []) or [])
+    extra = getattr(matcher, 'upstream_extra_servers', None)
     if up_host == TOR_DNS_HOST or not extra:
         return forwarder.forward(request, up_host, up_port)
-    servers = [(up_host, up_port)] + extra
+    servers = [(up_host, up_port)] + list(extra)
     mode = getattr(matcher, 'upstream_mode', 'fallback')
     return forwarder.forward_multi(request, servers, mode=mode)
 
@@ -86,10 +119,8 @@ def _contains_bogus_ip(reply: dnslib.DNSRecord, bogus_ips: set) -> bool:
     return False
 
 
-def _anonymized_ip(client_ip: str, enabled: bool) -> str:
-    """Mask the last IPv4 octet / IPv6 interface identifier for logging when enabled."""
-    if not enabled:
-        return client_ip
+@lru_cache(maxsize=4096)
+def _anonymized_ip_cached(client_ip: str) -> str:
     try:
         ip_obj = ipaddress.ip_address(client_ip)
         if ip_obj.version == 4:
@@ -105,434 +136,422 @@ def _anonymized_ip(client_ip: str, enabled: bool) -> str:
         return client_ip
 
 
+def _anonymized_ip(client_ip: str, enabled: bool) -> str:
+    """Mask the last IPv4 octet / IPv6 interface identifier for logging when enabled."""
+    if not enabled:
+        return client_ip
+    return _anonymized_ip_cached(client_ip)
+
+
+def _is_private_answer(reply: dnslib.DNSRecord) -> str | None:
+    """Return the first private/loopback/link-local/reserved A/AAAA in reply, else None."""
+    for rr in reply.rr:
+        if rr.rtype in (dnslib.QTYPE.A, dnslib.QTYPE.AAAA):
+            ip_str = str(rr.rdata).strip()
+            try:
+                ip_obj = ipaddress.ip_address(ip_str)
+            except ValueError:
+                continue
+            if (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local
+                    or ip_obj.is_reserved or ip_obj.is_unspecified):
+                return ip_str
+    return None
+
+
+def _emit(domain, log_ip, status, qtype, matched_rule='', elapsed=0.0,
+          resolved_ip=None, resolved_by='', dnssec_status='N/A', ttl=0):
+    """Write one query to the DB log queue and the live WebSocket feed.
+
+    The log-exclusion check runs once here (it used to run twice per query,
+    once in the DB logger and once in the broadcaster, double-counting hits).
+    """
+    if is_domain_log_excluded(domain):
+        return
+    dns_logger.log_query(domain, log_ip, status, qtype,
+                         matched_rule=matched_rule, response_time_ms=elapsed,
+                         resolved_ip=resolved_ip, resolved_by=resolved_by,
+                         dnssec_status=dnssec_status, ttl=ttl, check_exclusions=False)
+    _broadcast(domain, log_ip, status, qtype, matched_rule, elapsed,
+               resolved_ip=resolved_ip, resolved_by=resolved_by,
+               dnssec_status=dnssec_status, ttl=ttl)
+
+
 class DNSShieldResolver(BaseResolver):
     def __init__(self, matcher, upstream_host: str, upstream_port: int):
         self.matcher = matcher
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
 
+    # ── helpers ──────────────────────────────────────────────────────────────
+
+    def _blocked(self, request):
+        return _block_reply(request, getattr(self.matcher, 'block_mode', 'nxdomain'), matcher=self.matcher)
+
+    def _hit(self, module_key: str):
+        inc = getattr(self.matcher, 'increment_module_hit', None)
+        if inc:
+            inc(module_key)
+
+    def _inspect_reply(self, reply: dnslib.DNSRecord, group_id):
+        """
+        Post-upstream inspection shared by live queries and cache prefetch.
+        Returns (module, status, reason, resolved_by) when the answer must be
+        blocked, else None.
+        """
+        m = self.matcher
+        if reply.header.rcode != dnslib.RCODE.NOERROR or not reply.rr:
+            return None
+
+        # CNAME Uncloaking — catch cloaked 3rd-party trackers behind a CNAME chain
+        if getattr(m, 'cname_uncloaking_enabled', True):
+            for rr in reply.rr:
+                if rr.rtype != dnslib.QTYPE.CNAME:
+                    continue
+                target = str(rr.rdata).rstrip('.').lower()
+                if not target or m.is_allowed(target, group_id=group_id):
+                    continue
+                verdict = m.adblock_verdict(target) if getattr(m, 'adblock_engine_enabled', True) else None
+                if verdict and verdict[0] == 'exception':
+                    continue
+                reason = None
+                if m.in_gravity(target):
+                    reason = f"CNAME (Gravity) -> {target}"
+                elif (d_match := m.match_domain(target, group_id=group_id)):
+                    reason = f"CNAME (Domain: {d_match}) -> {target}"
+                elif (p_match := m.match_pattern(target, group_id=group_id)):
+                    reason = f"CNAME (Pattern: {p_match[1]}) -> {target}"
+                elif verdict and verdict[0] == 'block':
+                    reason = f"CNAME (Adblock: {verdict[1]}) -> {target}"
+                if reason:
+                    return 'cname', 'blocked_list', reason, 'Blocked (CNAME Uncloaking)'
+
+        # DNS Rebinding Protection — public names resolving to private addresses
+        if getattr(m, 'rebinding_protection_enabled', True):
+            leaked_ip = _is_private_answer(reply)
+            if leaked_ip:
+                return ('rebinding', 'blocked_domain', f"DNS Rebinding: Private IP ({leaked_ip})",
+                        'Blocked (DNS Rebinding)')
+        return None
+
+    # ── main entry point ─────────────────────────────────────────────────────
+
     def resolve(self, request: dnslib.DNSRecord, handler) -> dnslib.DNSRecord:
-        from dns_proxy import forwarder, dns_logger, cache
         dns_cache = cache.get_cache()
+        m = self.matcher
+        runtime_stats.count_query()
 
         start = time.monotonic()
         domain = str(request.q.qname).rstrip('.')
+        domain_lower = domain.lower()
         qtype = dnslib.QTYPE.get(request.q.qtype, str(request.q.qtype))
         client_ip = handler.client_address[0]
-        log_ip = _anonymized_ip(client_ip, getattr(self.matcher, 'anonymize_client_ip_enabled', False))
-        up_host, up_port = _upstream_for_client(client_ip, self.upstream_host, self.upstream_port)
+        log_ip = _anonymized_ip(client_ip, getattr(m, 'anonymize_client_ip_enabled', False))
+        clients = _client_state()
+        if client_ip in clients.tor:
+            up_host, up_port = TOR_DNS_HOST, TOR_DNS_PORT
+        else:
+            up_host, up_port = self.upstream_host, self.upstream_port
 
-        # -0.01 Access control — allowed/disallowed client CIDR lists (Settings → DNS → Access Control)
-        if hasattr(self.matcher, 'is_client_allowed') and not self.matcher.is_client_allowed(client_ip):
-            elapsed = (time.monotonic() - start) * 1000
-            dns_logger.log_query(domain, log_ip, 'blocked_client', qtype,
-                                 matched_rule='Client not in allowed access list', response_time_ms=elapsed,
-                                 resolved_by='Blocked (Access Control)')
-            _broadcast(domain, log_ip, 'blocked_client', qtype, 'Access Control', elapsed,
-                       resolved_by='Blocked (Access Control)')
+        def ms():
+            return (time.monotonic() - start) * 1000
+
+        def blocked(module, status, rule, resolved_by):
+            if module:
+                self._hit(module)
+            _emit(domain, log_ip, status, qtype, rule, ms(), resolved_by=resolved_by)
+            return self._blocked(request)
+
+        def refused(status, rule, resolved_by, rcode=dnslib.RCODE.REFUSED):
+            _emit(domain, log_ip, status, qtype, rule, ms(), resolved_by=resolved_by)
             reply = request.reply()
-            reply.header.rcode = dnslib.RCODE.REFUSED
+            reply.header.rcode = rcode
             return reply
+
+        def forwarded(reply, resolved_by, rule='', status='allowed'):
+            _emit(domain, log_ip, status, qtype, rule, ms(),
+                  resolved_ip=_extract_ip(reply), resolved_by=resolved_by,
+                  dnssec_status=_get_dnssec_status(reply), ttl=_get_min_ttl(reply))
+            return reply
+
+        # -0.01 Access control — allowed/disallowed client CIDR lists
+        if hasattr(m, 'is_client_allowed') and not m.is_client_allowed(client_ip):
+            return refused('blocked_client', 'Client not in allowed access list', 'Blocked (Access Control)')
 
         # 0.00 Rate Limit Guard — flood & amplification attack protection
-        if getattr(self.matcher, 'rate_limiting_enabled', True):
-            if not _check_rate_limit(client_ip):
-                if hasattr(self.matcher, 'increment_module_hit'):
-                    self.matcher.increment_module_hit('rate_limit')
-                elapsed = (time.monotonic() - start) * 1000
-                dns_logger.log_query(domain, log_ip, 'blocked_client', qtype,
-                                     matched_rule='Rate Limit Exceeded (>300 queries/5s)',
-                                     response_time_ms=elapsed,
-                                     resolved_by='Blocked (Rate Limit)')
-                _broadcast(domain, log_ip, 'blocked_client', qtype,
-                           'Rate Limit Exceeded (>300 queries/5s)', elapsed,
-                           resolved_by='Blocked (Rate Limit)')
-                reply = request.reply()
-                reply.header.rcode = dnslib.RCODE.REFUSED
-                return reply
+        if getattr(m, 'rate_limiting_enabled', True) and not _check_rate_limit(client_ip):
+            self._hit('rate_limit')
+            return refused('blocked_client', f'Rate Limit Exceeded (>{RATE_LIMIT} queries/{RATE_WINDOW_SEC:g}s)',
+                           'Blocked (Rate Limit)')
 
-        # 0.005 Disable IPv6 — respond NODATA to AAAA queries (Settings → DNS)
-        if getattr(self.matcher, 'disable_ipv6_enabled', False) and request.q.qtype == dnslib.QTYPE.AAAA:
-            elapsed = (time.monotonic() - start) * 1000
-            dns_logger.log_query(domain, log_ip, 'allowed', qtype,
-                                 response_time_ms=elapsed, resolved_by='Blocked (IPv6 Disabled)')
-            _broadcast(domain, log_ip, 'allowed', qtype, 'IPv6 disabled', elapsed,
-                       resolved_by='Blocked (IPv6 Disabled)')
+        # 0.005 Disable IPv6 — respond NODATA to AAAA queries
+        if getattr(m, 'disable_ipv6_enabled', False) and request.q.qtype == dnslib.QTYPE.AAAA:
+            _emit(domain, log_ip, 'allowed', qtype, 'IPv6 disabled', ms(), resolved_by='Blocked (IPv6 Disabled)')
             return request.reply()  # NOERROR, no answers
 
-        # 0. Check Shield Status (global)
-        from dns.shield import is_shield_active
-        if not is_shield_active():
-            reply = _forward(self.matcher, request, up_host, up_port)
-            elapsed = (time.monotonic() - start) * 1000
-            resolved_ip = _extract_ip(reply)
-            dns_logger.log_query(domain, log_ip, 'allowed', qtype,
-                                 response_time_ms=elapsed, resolved_ip=resolved_ip,
-                                 resolved_by=f"{up_host} (Shield Off)", ttl=_get_min_ttl(reply))
-            _broadcast(domain, log_ip, 'allowed', qtype, '', elapsed,
-                       resolved_ip=resolved_ip, resolved_by=f"{up_host} (Shield Off)")
-            return reply
-
-        # 0.04 Per-client shield bypass — forward everything for this IP
-        if _is_client_bypassed(client_ip):
-            reply = _forward(self.matcher, request, up_host, up_port)
-            elapsed = (time.monotonic() - start) * 1000
-            resolved_ip = _extract_ip(reply)
-            dns_logger.log_query(domain, log_ip, 'allowed', qtype,
-                                 response_time_ms=elapsed, resolved_ip=resolved_ip,
-                                 resolved_by=f"{up_host} (Client Bypass)", ttl=_get_min_ttl(reply))
-            _broadcast(domain, log_ip, 'allowed', qtype, 'Client shield bypass', elapsed,
-                       resolved_ip=resolved_ip, resolved_by=f"{up_host} (Client Bypass)")
-            return reply
+        # 0. Global shield off / 0.04 per-client bypass — forward everything
+        shield_on = is_shield_active()
+        if not shield_on or client_ip in clients.bypass:
+            label = 'Shield Off' if not shield_on else 'Client Bypass'
+            reply = _forward(m, request, up_host, up_port)
+            return forwarded(reply, f"{up_host} ({label})",
+                             rule='' if not shield_on else 'Client shield bypass')
 
         # 0.05 Full client ban — block all DNS for this IP
-        if _is_client_blocked(client_ip):
-            elapsed = (time.monotonic() - start) * 1000
-            dns_logger.log_query(domain, log_ip, 'blocked_client', qtype,
-                                 matched_rule='Client blocked', response_time_ms=elapsed,
-                                 resolved_by='Blocked (Client)')
-            _broadcast(domain, log_ip, 'blocked_client', qtype, 'Client blocked', elapsed,
-                       resolved_by='Blocked (Client)')
-            reply = request.reply()
-            reply.header.rcode = dnslib.RCODE.NXDOMAIN
-            return reply
+        if client_ip in clients.blocked:
+            return refused('blocked_client', 'Client blocked', 'Blocked (Client)', rcode=dnslib.RCODE.NXDOMAIN)
 
         # 0.06 Local DNS / CNAME (authoritative for configured names)
-        from dns_proxy.local_dns import get_local_dns
         local = get_local_dns().resolve(request)
         if local is not None:
             reply, resolved_ip, source = local
-            elapsed = (time.monotonic() - start) * 1000
             ttl = _get_min_ttl(reply) if reply.rr else 0
-            dns_logger.log_query(domain, log_ip, 'allowed', qtype,
-                                 response_time_ms=elapsed, resolved_ip=resolved_ip,
-                                 resolved_by=source, ttl=ttl)
-            _broadcast(domain, log_ip, 'allowed', qtype, source, elapsed,
-                       resolved_ip=resolved_ip, resolved_by=source, ttl=ttl)
+            _emit(domain, log_ip, 'allowed', qtype, source, ms(),
+                  resolved_ip=resolved_ip, resolved_by=source, ttl=ttl)
             return reply
 
         # 0.07 Canary domains (prevent DoH and Apple iCloud Private Relay bypass)
-        domain_lower = domain.lower()
-        if getattr(self.matcher, 'canary_blocking_enabled', True) and domain_lower in CANARY_DOMAINS:
-            if hasattr(self.matcher, 'increment_module_hit'):
-                self.matcher.increment_module_hit('canary')
-            elapsed = (time.monotonic() - start) * 1000
-            dns_logger.log_query(domain, log_ip, 'blocked_domain', qtype,
-                                 matched_rule='Canary (DoH/iCloud Bypass)', response_time_ms=elapsed,
-                                 resolved_by='Blocked (Canary)')
-            _broadcast(domain, log_ip, 'blocked_domain', qtype, 'Canary (DoH/iCloud Bypass)', elapsed,
-                       resolved_by='Blocked (Canary)')
-            return nxdomain()
+        if getattr(m, 'canary_blocking_enabled', True) and domain_lower in CANARY_DOMAINS:
+            return blocked('canary', 'blocked_domain', 'Canary (DoH/iCloud Bypass)', 'Blocked (Canary)')
 
-        # 0.1 Check Cache
-        cached_resp = dns_cache.get(request)
-        if cached_resp:
-            elapsed = (time.monotonic() - start) * 1000
-            resolved_ip = _extract_ip(cached_resp)
+        # 0.1 Resolve identity (group) — from the in-memory client map, no DB hit
+        group_id = clients.groups.get(client_ip)
+
+        # Rule evaluation runs before the cache, so a reply cached for one group
+        # can never leak to a client whose group blocks that name.
+        allowlisted = m.is_allowed(domain, group_id=group_id)
+        adlist_exception = None
+        if not allowlisted:
+            verdict = m.adblock_verdict(domain) if getattr(m, 'adblock_engine_enabled', True) else None
+            if verdict and verdict[0] == 'exception':
+                # 1.5 Adlist exception (@@ rule inside a fetched ad list)
+                adlist_exception = verdict[1]
+            else:
+                # 2. Pattern match
+                pattern_match = m.match_pattern(domain, group_id=group_id)
+                if pattern_match:
+                    pid, pname = pattern_match
+                    hit_counters.bump_pattern(pid)
+                    return blocked(None, 'blocked_pattern', pname, 'Blocked (Pattern)')
+
+                # 3. Domain blocklist
+                domain_match = m.match_domain(domain, group_id=group_id)
+                if domain_match:
+                    hit_counters.bump_domain(domain_match)
+                    return blocked(None, 'blocked_domain', domain_match, 'Blocked (Domain)')
+
+                # 4. Gravity (adlists)
+                if m.in_gravity(domain):
+                    return blocked(None, 'blocked_list', '', 'Blocked (Gravity)')
+
+                # 4.5 AI Heuristic (DGA)
+                if getattr(m, 'dga_protection_enabled', True) and m.is_dga(domain):
+                    return blocked('dga', 'blocked_ai', 'AI: High Entropy (DGA)', 'Blocked (AI)')
+
+                # 4.6 Native Adblock engine match
+                if verdict and verdict[0] == 'block':
+                    return blocked('adblock', 'blocked_list', f"Adblock: {verdict[1]}", 'Blocked (Adblock)')
+
+        # 4.9 Answer cache (keyed per group)
+        cached_resp, remaining, orig_ttl = dns_cache.get_with_ttl(request, group_id)
+        if cached_resp is not None:
             ttl = _get_min_ttl(cached_resp)
-            dns_logger.log_query(domain, log_ip, 'allowed', qtype, 
-                                 response_time_ms=elapsed, resolved_ip=resolved_ip,
-                                 resolved_by='Cache', ttl=ttl)
-            _broadcast(domain, log_ip, 'allowed', qtype, '', elapsed, 
-                       resolved_ip=resolved_ip, resolved_by='Cache', ttl=ttl)
+            _emit(domain, log_ip, 'allowed', qtype, '', ms(),
+                  resolved_ip=_extract_ip(cached_resp), resolved_by='Cache', ttl=ttl)
+            _maybe_prefetch(self, request, group_id, up_host, up_port, remaining, orig_ttl)
             return cached_resp
 
-        # 0.1 Resolve Identity
-        group_id = _resolve_identity(client_ip)
-
-        def nxdomain():
-            return _block_reply(request, getattr(self.matcher, 'block_mode', 'nxdomain'), matcher=self.matcher)
-
-        # 1. Allowlist — always forward
-        if self.matcher.is_allowed(domain, group_id=group_id):
-            reply = _forward(self.matcher, request, up_host, up_port)
-            elapsed = (time.monotonic() - start) * 1000
-            resolved_ip = _extract_ip(reply)
-            dnssec = _get_dnssec_status(reply)
-            ttl = _get_min_ttl(reply)
-            dns_logger.log_query(domain, log_ip, 'allowed', qtype,
-                                 response_time_ms=elapsed, resolved_ip=resolved_ip,
-                                 resolved_by=up_host, dnssec_status=dnssec, ttl=ttl)
-            _broadcast(domain, log_ip, 'allowed', qtype, '', elapsed,
-                       resolved_ip=resolved_ip, resolved_by=up_host,
-                       dnssec_status=dnssec, ttl=ttl)
-            dns_cache.put(request, reply)
-            return reply
-
-        # 1.5 Adlist exception (@@ rule inside a fetched ad/block list) — this is
-        # different from the admin-curated Allowlist above: it comes from the
-        # ad lists themselves (e.g. an AdGuard/EasyList-style list that both
-        # blocks a tracker domain and explicitly un-blocks one of its own
-        # subdomains with "@@"). Gravity's flat domain set has no concept of
-        # exceptions, so without this check a list's own "@@" rule would be
-        # silently lost — the domain would just hit the blunt gravity/domain
-        # blocklist checks below and get blocked anyway.
-        if getattr(self.matcher, 'adblock_engine_enabled', True):
-            adlist_exception = self.matcher.is_adlist_exception(domain)
-            if adlist_exception:
-                reply = _forward(self.matcher, request, up_host, up_port)
-                elapsed = (time.monotonic() - start) * 1000
-                resolved_ip = _extract_ip(reply)
-                dnssec = _get_dnssec_status(reply)
-                ttl = _get_min_ttl(reply)
-                dns_logger.log_query(domain, log_ip, 'allowed', qtype,
-                                     matched_rule=adlist_exception, response_time_ms=elapsed,
-                                     resolved_ip=resolved_ip, resolved_by='Allowed (Adlist Exception)',
-                                     dnssec_status=dnssec, ttl=ttl)
-                _broadcast(domain, log_ip, 'allowed', qtype, adlist_exception, elapsed,
-                           resolved_ip=resolved_ip, resolved_by='Allowed (Adlist Exception)',
-                           dnssec_status=dnssec, ttl=ttl)
-                dns_cache.put(request, reply)
-                return reply
-
-        # 2. Pattern match
-        pattern_match = self.matcher.match_pattern(domain, group_id=group_id)
-        if pattern_match:
-            pid, pname = pattern_match
-            elapsed = (time.monotonic() - start) * 1000
-            dns_logger.log_query(domain, log_ip, 'blocked_pattern', qtype,
-                                 matched_rule=pname, response_time_ms=elapsed,
-                                 resolved_by='Blocked (Pattern)')
-            _broadcast(domain, log_ip, 'blocked_pattern', qtype, pname, elapsed, 
-                       resolved_by='Blocked (Pattern)')
-            _increment_pattern_hit(pid)
-            return nxdomain()
-
-        # 3. Domain blocklist
-        domain_match = self.matcher.match_domain(domain, group_id=group_id)
-        if domain_match:
-            elapsed = (time.monotonic() - start) * 1000
-            dns_logger.log_query(domain, log_ip, 'blocked_domain', qtype,
-                                 matched_rule=domain_match, response_time_ms=elapsed,
-                                 resolved_by='Blocked (Domain)')
-            _broadcast(domain, log_ip, 'blocked_domain', qtype, domain_match, elapsed,
-                       resolved_by='Blocked (Domain)')
-            _increment_domain_hit(domain_match)
-            return nxdomain()
-
-        # 4. Gravity (adlists)
-        if self.matcher.in_gravity(domain):
-            elapsed = (time.monotonic() - start) * 1000
-            dns_logger.log_query(domain, log_ip, 'blocked_list', qtype,
-                                 response_time_ms=elapsed, resolved_by='Blocked (Gravity)')
-            _broadcast(domain, log_ip, 'blocked_list', qtype, '', elapsed, 
-                       resolved_by='Blocked (Gravity)')
-            return nxdomain()
-
-        # 4.5 AI Heuristic (DGA)
-        if getattr(self.matcher, 'dga_protection_enabled', True) and self.matcher.is_dga(domain):
-            if hasattr(self.matcher, 'increment_module_hit'):
-                self.matcher.increment_module_hit('dga')
-            elapsed = (time.monotonic() - start) * 1000
-            dns_logger.log_query(domain, log_ip, 'blocked_ai', qtype,
-                                 matched_rule='AI: High Entropy (DGA)', response_time_ms=elapsed,
-                                 resolved_by='Blocked (AI)')
-            _broadcast(domain, log_ip, 'blocked_ai', qtype, 'AI: High Entropy (DGA)', elapsed,
-                       resolved_by='Blocked (AI)')
-            return nxdomain()
-
-        # 4.6 Native Adblock engine match
-        if getattr(self.matcher, 'adblock_engine_enabled', True):
-            adblock_match = self.matcher.match_adblock(domain)
-            if adblock_match:
-                if hasattr(self.matcher, 'increment_module_hit'):
-                    self.matcher.increment_module_hit('adblock')
-                elapsed = (time.monotonic() - start) * 1000
-                dns_logger.log_query(domain, log_ip, 'blocked_list', qtype,
-                                     matched_rule=f"Adblock: {adblock_match}", response_time_ms=elapsed,
-                                     resolved_by='Blocked (Adblock)')
-                _broadcast(domain, log_ip, 'blocked_list', qtype, f"Adblock: {adblock_match}", elapsed,
-                           resolved_by='Blocked (Adblock)')
-                return nxdomain()
-
         # 5. Forward to upstream
-        reply = _forward(self.matcher, request, up_host, up_port)
-        elapsed = (time.monotonic() - start) * 1000
+        reply = _forward(m, request, up_host, up_port)
+
+        if allowlisted or adlist_exception:
+            # Admin allowlist / adlist @@ exception: no post-inspection.
+            if allowlisted:
+                forwarded(reply, up_host)
+            else:
+                forwarded(reply, 'Allowed (Adlist Exception)', rule=adlist_exception)
+            dns_cache.put(request, reply, group_id)
+            return reply
 
         # 5.01 Upstream outage protection — serve a stale cached answer instead of SERVFAIL
         if reply.header.rcode == dnslib.RCODE.SERVFAIL:
-            stale_resp, is_stale = dns_cache.get_stale(request)
+            stale_resp, _is_stale = dns_cache.get_stale(request, group_id)
             if stale_resp is not None:
-                elapsed = (time.monotonic() - start) * 1000
-                resolved_ip = _extract_ip(stale_resp)
-                ttl = _get_min_ttl(stale_resp)
-                dns_logger.log_query(domain, log_ip, 'allowed', qtype,
-                                     response_time_ms=elapsed, resolved_ip=resolved_ip,
-                                     resolved_by='Cache (stale — upstream unreachable)', ttl=ttl)
-                _broadcast(domain, log_ip, 'allowed', qtype, '', elapsed,
-                           resolved_ip=resolved_ip, resolved_by='Cache (stale — upstream unreachable)', ttl=ttl)
+                _emit(domain, log_ip, 'allowed', qtype, '', ms(),
+                      resolved_ip=_extract_ip(stale_resp),
+                      resolved_by='Cache (stale — upstream unreachable)', ttl=_get_min_ttl(stale_resp))
                 return stale_resp
 
         # 5.02 Bogus-NXDOMAIN — treat known ISP-hijack sinkhole IPs as NXDOMAIN
-        bogus_ips = getattr(self.matcher, 'bogus_nxdomain_ips', None)
+        bogus_ips = getattr(m, 'bogus_nxdomain_ips', None)
         if bogus_ips and reply.header.rcode == dnslib.RCODE.NOERROR and _contains_bogus_ip(reply, bogus_ips):
-            elapsed = (time.monotonic() - start) * 1000
-            dns_logger.log_query(domain, log_ip, 'nxdomain', qtype,
-                                 matched_rule='Bogus NXDOMAIN (ISP hijack IP)', response_time_ms=elapsed,
-                                 resolved_by='Blocked (Bogus NXDOMAIN)')
-            _broadcast(domain, log_ip, 'nxdomain', qtype, 'Bogus NXDOMAIN (ISP hijack IP)', elapsed,
-                       resolved_by='Blocked (Bogus NXDOMAIN)')
-            reply = request.reply()
-            reply.header.rcode = dnslib.RCODE.NXDOMAIN
-            return reply
+            return refused('nxdomain', 'Bogus NXDOMAIN (ISP hijack IP)', 'Blocked (Bogus NXDOMAIN)',
+                           rcode=dnslib.RCODE.NXDOMAIN)
 
-        # 5.1 CNAME Uncloaking — inspect resolved CNAME chain to catch cloaked 3rd-party trackers
-        if getattr(self.matcher, 'cname_uncloaking_enabled', True) and reply.header.rcode == dnslib.RCODE.NOERROR and reply.rr:
-            for rr in reply.rr:
-                if rr.rtype == dnslib.QTYPE.CNAME:
-                    cname_target = str(rr.rdata).rstrip('.').lower()
-                    if (not cname_target or self.matcher.is_allowed(cname_target, group_id=group_id)
-                            or self.matcher.is_adlist_exception(cname_target)):
-                        continue
-
-                    cname_blocked = False
-                    reason = ''
-                    if self.matcher.in_gravity(cname_target):
-                        cname_blocked = True
-                        reason = f"CNAME (Gravity) -> {cname_target}"
-                    elif (d_match := self.matcher.match_domain(cname_target, group_id=group_id)):
-                        cname_blocked = True
-                        reason = f"CNAME (Domain: {d_match}) -> {cname_target}"
-                    elif (p_match := self.matcher.match_pattern(cname_target, group_id=group_id)):
-                        cname_blocked = True
-                        reason = f"CNAME (Pattern: {p_match[1]}) -> {cname_target}"
-                    elif (ab_match := self.matcher.match_adblock(cname_target)):
-                        cname_blocked = True
-                        reason = f"CNAME (Adblock: {ab_match}) -> {cname_target}"
-
-                    if cname_blocked:
-                        if hasattr(self.matcher, 'increment_module_hit'):
-                            self.matcher.increment_module_hit('cname')
-                        dns_logger.log_query(domain, log_ip, 'blocked_list', qtype,
-                                             matched_rule=reason, response_time_ms=elapsed,
-                                             resolved_by='Blocked (CNAME Uncloaking)', ttl=0)
-                        _broadcast(domain, log_ip, 'blocked_list', qtype, reason, elapsed,
-                                   resolved_by='Blocked (CNAME Uncloaking)', ttl=0)
-                        return nxdomain()
-
-        # 5.2 DNS Rebinding Protection — block public domains resolving to RFC1918 / loopback / link-local addresses
-        if getattr(self.matcher, 'rebinding_protection_enabled', True) and reply.header.rcode == dnslib.RCODE.NOERROR and reply.rr:
-            has_private_ip = False
-            leaked_ip = ''
-            for rr in reply.rr:
-                if rr.rtype in (dnslib.QTYPE.A, dnslib.QTYPE.AAAA):
-                    ip_str = str(rr.rdata).strip()
-                    try:
-                        ip_obj = ipaddress.ip_address(ip_str)
-                        if (ip_obj.is_private or ip_obj.is_loopback or 
-                            ip_obj.is_link_local or ip_obj.is_reserved or 
-                            ip_obj.is_unspecified):
-                            has_private_ip = True
-                            leaked_ip = ip_str
-                            break
-                    except ValueError:
-                        pass
-
-            if has_private_ip:
-                if hasattr(self.matcher, 'increment_module_hit'):
-                    self.matcher.increment_module_hit('rebinding')
-                dns_logger.log_query(domain, log_ip, 'blocked_domain', qtype,
-                                     matched_rule=f"DNS Rebinding: Private IP ({leaked_ip})",
-                                     response_time_ms=elapsed,
-                                     resolved_by='Blocked (DNS Rebinding)', ttl=0)
-                _broadcast(domain, log_ip, 'blocked_domain', qtype,
-                           f"DNS Rebinding: Private IP ({leaked_ip})", elapsed,
-                           resolved_by='Blocked (DNS Rebinding)', ttl=0)
-                return nxdomain()
+        # 5.1 CNAME uncloaking / 5.2 DNS rebinding protection
+        inspection = self._inspect_reply(reply, group_id)
+        if inspection:
+            module, status, reason, resolved_by = inspection
+            self._hit(module)
+            _emit(domain, log_ip, status, qtype, reason, ms(), resolved_by=resolved_by, ttl=0)
+            return self._blocked(request)
 
         # 5.3 HTTPS (Type 65) / SVCB (Type 64) ECH Evasion Protection
-        is_https_svcb = qtype in ('HTTPS', 'SVCB') or getattr(request.q, 'qtype', 0) in (64, 65)
-        if is_https_svcb and getattr(self.matcher, 'https_ech_protection_enabled', True):
-            if hasattr(self.matcher, 'increment_module_hit'):
-                self.matcher.increment_module_hit('https_ech')
-            dns_logger.log_query(domain, log_ip, 'allowed', qtype,
-                                 response_time_ms=elapsed, resolved_ip=_extract_ip(reply),
-                                 resolved_by=f"{up_host} (ECH Guard)", dnssec_status=_get_dnssec_status(reply),
-                                 ttl=_get_min_ttl(reply))
-            _broadcast(domain, log_ip, 'allowed', qtype, 'ECH Guard', elapsed,
-                       resolved_ip=_extract_ip(reply), resolved_by=f"{up_host} (ECH Guard)",
-                       dnssec_status=_get_dnssec_status(reply), ttl=_get_min_ttl(reply))
+        if request.q.qtype in (64, 65) and getattr(m, 'https_ech_protection_enabled', True):
+            self._hit('https_ech')
+            forwarded(reply, f"{up_host} (ECH Guard)", rule='ECH Guard')
+            dns_cache.put(request, reply, group_id)
             return reply
 
         status = 'nxdomain' if reply.header.rcode == dnslib.RCODE.NXDOMAIN else 'allowed'
-        resolved_ip = _extract_ip(reply)
-        dnssec = _get_dnssec_status(reply)
-        ttl = _get_min_ttl(reply)
-        dns_logger.log_query(domain, log_ip, status, qtype,
-                             response_time_ms=elapsed, resolved_ip=resolved_ip,
-                             resolved_by=up_host, dnssec_status=dnssec, ttl=ttl)
-        _broadcast(domain, log_ip, status, qtype, '', elapsed,
-                   resolved_ip=resolved_ip, resolved_by=up_host,
-                   dnssec_status=dnssec, ttl=ttl)
+        forwarded(reply, up_host, status=status)
         # Cache both positive and negative (NXDOMAIN) answers; DNSCache.put()
         # applies the configured min/max/negative TTL rules and ignores
         # anything else (SERVFAIL, REFUSED, truncated).
-        dns_cache.put(request, reply)
+        dns_cache.put(request, reply, group_id)
         return reply
+
+
+# ─── Cache prefetch ──────────────────────────────────────────────────────────
+# Popular names are refreshed in the background shortly before they expire, so
+# clients keep getting instant cache hits instead of paying a full upstream
+# round-trip every TTL.
+
+PREFETCH_MIN_TTL = 30          # don't bother for very short-lived records
+PREFETCH_WINDOW_FRACTION = 0.1  # refresh once <10% of the TTL remains
+_prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='dns-prefetch')
+_prefetch_inflight: set = set()
+_prefetch_lock = threading.Lock()
+prefetch_stats = {'scheduled': 0, 'refreshed': 0, 'evicted': 0}
+
+
+def _maybe_prefetch(resolver: 'DNSShieldResolver', request, group_id, up_host, up_port,
+                    remaining: float, orig_ttl: int):
+    if not getattr(resolver.matcher, 'cache_prefetch_enabled', True):
+        return
+    if orig_ttl < PREFETCH_MIN_TTL or remaining > max(2.0, orig_ttl * PREFETCH_WINDOW_FRACTION):
+        return
+    key = (str(request.q.qname).lower(), request.q.qtype, group_id)
+    with _prefetch_lock:
+        if key in _prefetch_inflight or len(_prefetch_inflight) > 256:
+            return
+        _prefetch_inflight.add(key)
+    prefetch_stats['scheduled'] += 1
+    # Copy the request: dnslib records are mutable and the caller keeps using it.
+    req_copy = dnslib.DNSRecord.parse(request.pack())
+
+    def _run():
+        try:
+            reply = _forward(resolver.matcher, req_copy, up_host, up_port)
+            if reply.header.rcode == dnslib.RCODE.SERVFAIL:
+                return
+            if resolver._inspect_reply(reply, group_id):
+                cache.get_cache().evict(req_copy, group_id)
+                prefetch_stats['evicted'] += 1
+                return
+            cache.get_cache().put(req_copy, reply, group_id)
+            prefetch_stats['refreshed'] += 1
+        except Exception as exc:
+            logger.debug(f"Prefetch failed for {key[0]}: {exc}")
+        finally:
+            with _prefetch_lock:
+                _prefetch_inflight.discard(key)
+
+    try:
+        _prefetch_pool.submit(_run)
+    except RuntimeError:  # pool shut down
+        with _prefetch_lock:
+            _prefetch_inflight.discard(key)
 
 
 TOR_DNS_HOST = '127.0.0.1'
 TOR_DNS_PORT = 9053
 
-_blocked_clients_cache = {
-    'ips': set(),
-    'last_check': 0,
-}
 
-_bypass_clients_cache = {
-    'ips': set(),
-    'last_check': 0,
-}
+# ─── Client state (ban / bypass / Tor / group) ──────────────────────────────
+# One query every few seconds builds every per-client lookup the resolver
+# needs. Previously each non-cached query ran 1–3 ORM queries just to find the
+# client's group, and three separate 5-second caches each hit the DB.
 
-_tor_clients_cache = {
-    'ips': set(),
-    'last_check': 0,
-}
+CLIENT_STATE_TTL = 5.0
+
+
+class _ClientState:
+    __slots__ = ('blocked', 'bypass', 'tor', 'groups', 'loaded_at')
+
+    def __init__(self, blocked=frozenset(), bypass=frozenset(), tor=frozenset(), groups=None, loaded_at=0.0):
+        self.blocked = blocked
+        self.bypass = bypass
+        self.tor = tor
+        self.groups = groups or {}
+        self.loaded_at = loaded_at
+
+
+_client_state_value = _ClientState()
+_client_state_lock = threading.Lock()
+
+
+def _load_client_state() -> _ClientState:
+    from dns.models import Client
+    blocked, bypass, tor, groups = set(), set(), set(), {}
+    rows = Client.objects.values_list('ip', 'is_blocked', 'shield_bypass', 'route_via_tor',
+                                      'user__profile__group_id')
+    for ip, is_blocked, is_bypass, via_tor, group_id in rows:
+        if is_blocked:
+            blocked.add(ip)
+        if is_bypass:
+            bypass.add(ip)
+        if via_tor:
+            tor.add(ip)
+        if group_id is not None:
+            groups[ip] = group_id
+    return _ClientState(frozenset(blocked), frozenset(bypass), frozenset(tor), groups, time.monotonic())
+
+
+def _client_state() -> _ClientState:
+    """Return the current client map, refreshing it at most every CLIENT_STATE_TTL seconds.
+
+    Only one thread refreshes; the others keep answering from the previous
+    snapshot instead of queueing behind the DB.
+    """
+    global _client_state_value
+    st = _client_state_value
+    if time.monotonic() - st.loaded_at < CLIENT_STATE_TTL:
+        return st
+    first_load = st.loaded_at == 0.0
+    if not _client_state_lock.acquire(blocking=first_load):
+        return st
+    try:
+        st = _client_state_value
+        if time.monotonic() - st.loaded_at < CLIENT_STATE_TTL:
+            return st
+        try:
+            st = _load_client_state()
+        except Exception as exc:
+            logger.error(f"Failed to refresh client state: {exc}")
+            # Keep serving the old snapshot; retry after another TTL.
+            st = _ClientState(st.blocked, st.bypass, st.tor, st.groups, time.monotonic())
+        _client_state_value = st
+        return st
+    finally:
+        _client_state_lock.release()
+
+
+def invalidate_client_state():
+    global _client_state_value
+    st = _client_state_value
+    _client_state_value = _ClientState(st.blocked, st.bypass, st.tor, st.groups, 0.0 if st.loaded_at == 0.0 else 1e-9)
 
 
 def _is_client_blocked(client_ip: str) -> bool:
-    """Return True if this client IP is fully DNS-banned. Refreshes every 5s."""
-    now = time.time()
-    if now - _blocked_clients_cache['last_check'] >= 5:
-        try:
-            from dns.models import Client
-            _blocked_clients_cache['ips'] = set(
-                Client.objects.filter(is_blocked=True).values_list('ip', flat=True)
-            )
-        except Exception as exc:
-            logger.error(f"Failed to refresh blocked clients: {exc}")
-        _blocked_clients_cache['last_check'] = now
-    return client_ip in _blocked_clients_cache['ips']
+    return client_ip in _client_state().blocked
 
 
 def _is_client_bypassed(client_ip: str) -> bool:
-    """Return True if DNS Shield filtering is disabled for this client IP."""
-    now = time.time()
-    if now - _bypass_clients_cache['last_check'] >= 5:
-        try:
-            from dns.models import Client
-            _bypass_clients_cache['ips'] = set(
-                Client.objects.filter(shield_bypass=True).values_list('ip', flat=True)
-            )
-        except Exception as exc:
-            logger.error(f"Failed to refresh bypass clients: {exc}")
-        _bypass_clients_cache['last_check'] = now
-    return client_ip in _bypass_clients_cache['ips']
+    return client_ip in _client_state().bypass
 
 
 def _is_client_tor_routed(client_ip: str) -> bool:
-    """Return True if this client IP should resolve DNS via Tor. Refreshes every 5s."""
-    now = time.time()
-    if now - _tor_clients_cache['last_check'] >= 5:
-        try:
-            from dns.models import Client
-            _tor_clients_cache['ips'] = set(
-                Client.objects.filter(route_via_tor=True).values_list('ip', flat=True)
-            )
-        except Exception as exc:
-            logger.error(f"Failed to refresh Tor-routed clients: {exc}")
-        _tor_clients_cache['last_check'] = now
-    return client_ip in _tor_clients_cache['ips']
+    return client_ip in _client_state().tor
 
 
 def _upstream_for_client(client_ip: str, host: str, port: int) -> tuple[str, int]:
@@ -543,18 +562,8 @@ def _upstream_for_client(client_ip: str, host: str, port: int) -> tuple[str, int
 
 
 def _resolve_identity(client_ip: str) -> int | None:
-    """Map client IP to a group ID via UserProfile."""
-    # Note: In production, this should be cached in Redis/memory
-    try:
-        from dns.models import Client
-        from users.models import UserProfile
-        client = Client.objects.filter(ip=client_ip).first()
-        if client and client.user:
-            return client.user.profile.group_id
-        # Fallback to direct UserProfile check if it's a fixed IP bypass
-        return None
-    except Exception:
-        return None
+    """Map client IP to a block-group ID (via its user's profile)."""
+    return _client_state().groups.get(client_ip)
 
 
 def _extract_ip(reply: dnslib.DNSRecord) -> str | None:
@@ -570,7 +579,7 @@ def _get_min_ttl(reply: dnslib.DNSRecord) -> int:
 
 
 def _get_dnssec_status(reply: dnslib.DNSRecord) -> str:
-    """Very basic DNSSEC detection — checking for AD bit or DO bit presence isn't enough, 
+    """Very basic DNSSEC detection — checking for AD bit or DO bit presence isn't enough,
     but we look if the record has any RRSIG or DNSKEY types in additional records."""
     ad_bit = reply.header.ad
     if ad_bit:
@@ -578,79 +587,89 @@ def _get_dnssec_status(reply: dnslib.DNSRecord) -> str:
     # Fallback to checking for signatures
     for rr in reply.auth + reply.ar:
         if rr.rtype in (dnslib.QTYPE.RRSIG, dnslib.QTYPE.DNSKEY, dnslib.QTYPE.DS):
-            return 'INSECURE' # Present but not validated by us
+            return 'INSECURE'  # Present but not validated by us
     return 'N/A'
 
 
-def _broadcast(domain, log_ip, status, qtype, matched_rule, elapsed, 
-               resolved_ip=None, resolved_by='', dnssec_status='N/A', ttl=0):
-    """Fire-and-forget broadcast to WebSocket channel layer."""
-    try:
-        from dns_proxy.log_exclusions import is_domain_log_excluded
-        if is_domain_log_excluded(domain):
-            return
-    except Exception:
-        pass
+# ─── Live feed broadcaster ───────────────────────────────────────────────────
+# Resolver threads only enqueue; one background thread with its own event loop
+# talks to Redis. Previously every query ran async_to_sync(group_send) inline
+# (spinning up a loop per call) — and a NameError on `client_ip` meant every
+# broadcast silently failed, so the live query feed never received anything.
 
-    import importlib
-    try:
-        from channels.layers import get_channel_layer
-        from asgiref.sync import async_to_sync
-        channel_layer = get_channel_layer()
-        if channel_layer is None:
-            return
-        data = {
-            'type': 'query_event',
-            'data': {
-                'domain': domain,
-                'client_ip': client_ip,
-                'status': status,
-                'query_type': qtype,
-                'matched_rule': matched_rule,
-                'response_time_ms': round(elapsed, 2),
-                'resolved_ip': resolved_ip,
-                'resolved_by': resolved_by,
-                'dnssec_status': dnssec_status,
-                'ttl': ttl,
-                'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-            }
-        }
-        async_to_sync(channel_layer.group_send)('query_log', data)
-    except Exception:
-        pass  # WebSocket broadcast is best-effort
+_broadcast_queue: queue.Queue = queue.Queue(maxsize=5000)
+_broadcast_thread: threading.Thread | None = None
+_broadcast_thread_lock = threading.Lock()
 
 
-def _increment_pattern_hit(pattern_id: int):
-    def _do():
+def _broadcast_worker():
+    # A plain daemon thread owning one event loop: blocking queue.get() happens
+    # here, never inside asyncio's executor (whose threads are joined at exit
+    # and would hang proxy shutdown).
+    from channels.layers import get_channel_layer
+    channel_layer = get_channel_layer()
+    if channel_layer is None:
+        return
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    while True:
+        data = _broadcast_queue.get()
+        if data is None:
+            break
         try:
-            from django.db.models import F
-            from blocks.models import Pattern
-            Pattern.objects.filter(pk=pattern_id).update(hit_count=F('hit_count') + 1)
-        except Exception:
-            pass
-    threading.Thread(target=_do, daemon=True).start()
+            loop.run_until_complete(
+                channel_layer.group_send('query_log', {'type': 'query_event', 'data': data}))
+        except Exception as exc:
+            logger.debug(f"Live feed broadcast failed: {exc}")
+            time.sleep(1)
+    loop.close()
+
+
+def _ensure_broadcaster():
+    global _broadcast_thread
+    if _broadcast_thread is not None and _broadcast_thread.is_alive():
+        return
+    with _broadcast_thread_lock:
+        if _broadcast_thread is None or not _broadcast_thread.is_alive():
+            _broadcast_thread = threading.Thread(target=_broadcast_worker, name='dns-broadcast', daemon=True)
+            _broadcast_thread.start()
+
+
+def _broadcast(domain, log_ip, status, qtype, matched_rule, elapsed,
+               resolved_ip=None, resolved_by='', dnssec_status='N/A', ttl=0):
+    """Fire-and-forget broadcast to WebSocket channel layer (non-blocking)."""
+    _ensure_broadcaster()
+    try:
+        _broadcast_queue.put_nowait({
+            'domain': domain,
+            'client_ip': log_ip,
+            'status': status,
+            'query_type': qtype,
+            'matched_rule': matched_rule,
+            'response_time_ms': round(elapsed, 2),
+            'resolved_ip': resolved_ip,
+            'resolved_by': resolved_by,
+            'dnssec_status': dnssec_status,
+            'ttl': ttl,
+            'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        })
+    except queue.Full:
+        pass  # live feed is best-effort; never slow down DNS for it
+
+
+# Back-compat shims (hit counters are now batched in dns_proxy.hit_counters)
+def _increment_pattern_hit(pattern_id: int):
+    hit_counters.bump_pattern(pattern_id)
 
 
 def _increment_domain_hit(domain: str):
-    def _do():
-        try:
-            from django.db.models import F
-            from django.utils import timezone
-            from blocks.models import BlockedDomain
-            BlockedDomain.objects.filter(domain=domain).update(
-                hit_count=F('hit_count') + 1,
-                last_hit=timezone.now()
-            )
-        except Exception:
-            pass
-    threading.Thread(target=_do, daemon=True).start()
+    hit_counters.bump_domain(domain)
 
 
 # ─── DNS-over-TLS (DoT) server — RFC 7858 ───────────────────────────────────
 
 import ssl
 import struct
-import asyncio
 
 DOT_PORT = 853
 
@@ -791,6 +810,10 @@ def _dot_cert_paths() -> tuple[str | None, str | None]:
 
 # ─── Singleton server ────────────────────────────────────────────────────────
 
+# dnslib's default logger prints every request and reply to stdout (two lines
+# per query into proxy.log). Keep only decode errors.
+_QUIET_DNSLIB_LOGGER = DNSLogger(log='-request,-reply,-truncated', prefix=True)
+
 _server: DNSServer | None = None
 _tcp_server: DNSServer | None = None
 _dot_server: DoTServer | None = None
@@ -811,6 +834,7 @@ def start_proxy(host: str, port: int, upstream_host: str, upstream_port: int,
             address=host,
             port=port,
             tcp=False,
+            logger=_QUIET_DNSLIB_LOGGER,
         )
 
         # DNS over TCP
@@ -819,6 +843,7 @@ def start_proxy(host: str, port: int, upstream_host: str, upstream_port: int,
             address=host,
             port=port,
             tcp=True,
+            logger=_QUIET_DNSLIB_LOGGER,
         )
 
         _server.start_thread()

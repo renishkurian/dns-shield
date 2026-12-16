@@ -69,11 +69,12 @@ class Adlist(models.Model):
 
 
 class GravityDomain(models.Model):
-    domain = models.CharField(max_length=255, db_index=True)
+    # The (domain, adlist) unique index already serves domain lookups; the two
+    # extra single-column domain indexes cost ~110 MB and slowed gravity runs.
+    domain = models.CharField(max_length=255)
     adlist = models.ForeignKey(Adlist, on_delete=models.CASCADE)
 
     class Meta:
-        indexes = [models.Index(fields=['domain'])]
         unique_together = [('domain', 'adlist')]
 
 

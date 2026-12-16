@@ -3,9 +3,11 @@ from django.contrib.auth.models import User
 
 
 class QueryLog(models.Model):
-    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
+    # timestamp / client_ip are covered by the composite indexes in Meta;
+    # separate single-column indexes only slowed down every insert.
+    timestamp = models.DateTimeField(auto_now_add=True)
     domain = models.CharField(max_length=255, db_index=True)
-    client_ip = models.GenericIPAddressField(db_index=True)
+    client_ip = models.GenericIPAddressField()
     status = models.CharField(choices=[
         ('allowed', 'Allowed'),
         ('blocked_pattern', 'Blocked by pattern'),
@@ -19,7 +21,7 @@ class QueryLog(models.Model):
     response_time_ms = models.FloatField(default=0)
     resolved_ip = models.GenericIPAddressField(null=True, blank=True)
     resolved_by = models.CharField(max_length=255, blank=True, null=True, db_index=True)
-    dnssec_status = models.CharField(max_length=20, default='N/A', db_index=True)
+    dnssec_status = models.CharField(max_length=20, default='N/A')
     query_type = models.CharField(max_length=10, default='A')
     ttl = models.IntegerField(default=0)
 

@@ -145,7 +145,10 @@ def should_start_on_ready() -> bool:
     """Avoid starting during migrate/collectstatic and Django autoreload parent."""
     skip_cmds = {
         'migrate', 'makemigrations', 'collectstatic', 'shell', 'test',
-        'createsuperuser', 'create_default_settings',
+        'createsuperuser', 'create_default_settings', 'db_maintenance',
+        # The DNS proxy is a separate process: running the scheduler there too
+        # meant every job (schedule rules, AI profiler, log purge) ran twice.
+        'run_proxy',
     }
     if any(cmd in sys.argv for cmd in skip_cmds):
         return False

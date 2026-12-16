@@ -143,3 +143,39 @@ class ClientIpTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RateLimiterTests(unittest.TestCase):
+    def test_window_and_limit(self):
+        from dns_proxy import proxy
+        ip = '10.9.9.9'
+        proxy._rate_limiter.pop(ip, None)
+        self.assertTrue(all(proxy._check_rate_limit(ip, limit=5, window_sec=60) for _ in range(5)))
+        self.assertFalse(proxy._check_rate_limit(ip, limit=5, window_sec=60))
+        # A zero-length window forgets everything immediately.
+        self.assertTrue(proxy._check_rate_limit(ip, limit=5, window_sec=0))
+
+
+class CacheGroupIsolationTests(unittest.TestCase):
+    def test_group_scoped_entries_and_ttl_info(self):
+        c = cache_mod.DNSCache(max_size=10)
+        req = _q('grp.example')
+        rep = req.reply()
+        rep.add_answer(dnslib.RR(req.q.qname, ttl=120, rdata=dnslib.A('1.1.1.1')))
+        c.put(req, rep, group_id=1)
+        self.assertIsNone(c.get(req, group_id=2))
+        resp, remaining, ttl = c.get_with_ttl(req, group_id=1)
+        self.assertIsNotNone(resp)
+        self.assertEqual(ttl, 120)
+        self.assertGreater(remaining, 100)
+        c.evict(req, group_id=1)
+        self.assertIsNone(c.get(req, group_id=1))
+
+
+class SuffixMatchTests(unittest.TestCase):
+    def test_parent_walk(self):
+        from dns_proxy.matcher import Matcher
+        idx = {'example.com': '*.example.com'}
+        self.assertEqual(Matcher._suffix_match('a.b.example.com', idx), 'example.com')
+        self.assertEqual(Matcher._suffix_match('example.com', idx), 'example.com')
+        self.assertIsNone(Matcher._suffix_match('notexample.com', idx))
