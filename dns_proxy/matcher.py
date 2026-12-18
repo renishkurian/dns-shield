@@ -67,6 +67,26 @@ def extract_domain_parts(domain: str) -> tuple[str, str, str]:
     return '', clean_domain, ''
 
 
+
+def detect_block_page_ip(configured: str = '') -> str:
+    """IPv4 address blocked names resolve to in block_page mode: the configured
+    `block_page_ip`, else this host's primary LAN address. '' if unknown."""
+    import ipaddress
+    import socket
+    configured = (configured or '').strip()
+    if configured:
+        try:
+            return str(ipaddress.IPv4Address(configured))
+        except ValueError:
+            logger.warning(f"block_page_ip {configured!r} is not an IPv4 address; auto-detecting")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('192.0.2.1', 9))   # TEST-NET; no packet is sent
+            ip = s.getsockname()[0]
+        return '' if ip.startswith('127.') else ip
+    except OSError:
+        return ''
+
 class Matcher:
     def __init__(self):
         self._lock = threading.RLock()
@@ -91,6 +111,7 @@ class Matcher:
         self.https_ech_protection_enabled = True
         self.rate_limiting_enabled = True
         self.block_mode = 'nxdomain'
+        self.block_page_ip = ''
         self.block_ip_v4 = '0.0.0.0'
         self.block_ip_v6 = '::'
         self.disable_ipv6_enabled = False
@@ -129,8 +150,11 @@ class Matcher:
             https_ech_enabled = settings_dict.get('module_https_ech_protection', 'true') != 'false'
             rate_limit_enabled = settings_dict.get('module_rate_limiting', 'true') != 'false'
             block_mode = settings_dict.get('block_mode', 'nxdomain')
-            if block_mode not in ('nxdomain', 'refused', 'null_ip', 'custom_ip'):
+            if block_mode not in ('nxdomain', 'refused', 'null_ip', 'custom_ip', 'block_page'):
                 block_mode = 'nxdomain'
+            block_page_ip = ''
+            if block_mode == 'block_page':
+                block_page_ip = detect_block_page_ip(settings_dict.get('block_page_ip', ''))
             block_ip_v4 = settings_dict.get('block_ip_v4', '0.0.0.0').strip() or '0.0.0.0'
             block_ip_v6 = settings_dict.get('block_ip_v6', '::').strip() or '::'
 
@@ -383,6 +407,7 @@ class Matcher:
                 self.https_ech_protection_enabled = https_ech_enabled
                 self.rate_limiting_enabled = rate_limit_enabled
                 self.block_mode = block_mode
+                self.block_page_ip = block_page_ip
                 self.block_ip_v4 = block_ip_v4
                 self.block_ip_v6 = block_ip_v6
                 self.disable_ipv6_enabled = disable_ipv6_enabled

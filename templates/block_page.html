@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{% if state == 'waiting' %}Unblocking {{ host }}…{% elif state == 'info' %}DNS Shield{% else %}Blocked: {{ host }}{% endif %}</title>
+{% if state == 'waiting' %}<meta http-equiv="refresh" content="{% if just_allowed %}12{% else %}5{% endif %};url={{ target }}">{% endif %}
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: #0f172a; color: #cbd5e1; font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; padding: 24px; }
+  .card { width: 100%; max-width: 520px; background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 32px; }
+  .badge { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; letter-spacing: .04em;
+           text-transform: uppercase; color: #f87171; }
+  .badge.ok { color: #4ade80; }
+  .badge.info { color: #60a5fa; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  h1 { margin: 12px 0 4px; font-size: 22px; color: #f1f5f9; word-break: break-all; }
+  p { margin: 8px 0; }
+  .muted { color: #94a3b8; font-size: 13px; }
+  dl { margin: 20px 0; padding: 14px 16px; background: #0f172a; border-radius: 10px; font-size: 13px; }
+  dt { color: #64748b; float: left; width: 90px; }
+  dd { margin: 0 0 6px 90px; color: #e2e8f0; word-break: break-word; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 24px; }
+  button, .btn { appearance: none; border: 1px solid #475569; background: transparent; color: #e2e8f0; padding: 10px 16px;
+                 border-radius: 8px; font: inherit; font-size: 14px; cursor: pointer; text-decoration: none; }
+  button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  button:hover, .btn:hover { filter: brightness(1.15); }
+  .warn { margin-top: 16px; font-size: 12px; color: #94a3b8; }
+  .bar { height: 4px; background: #334155; border-radius: 2px; overflow: hidden; margin-top: 18px; }
+  .bar span { display: block; height: 100%; width: 0; background: #4ade80; animation: fill {% if just_allowed %}12s{% else %}5s{% endif %} linear forwards; }
+  @keyframes fill { to { width: 100%; } }
+</style>
+</head>
+<body>
+<main class="card">
+{% if state == 'blocked' %}
+  <div class="badge"><span class="dot"></span>Blocked by DNS Shield</div>
+  <h1>{{ host }}</h1>
+  <p>This site was blocked on your network by {{ reason.summary }}.</p>
+  <dl>
+    {% if reason.rule %}<dt>Rule</dt><dd>{{ reason.rule }}</dd>{% endif %}
+    {% if reason.lists %}<dt>List{{ reason.lists|length|pluralize }}</dt><dd>{{ reason.lists|join:", " }}</dd>{% endif %}
+    <dt>Device</dt><dd>{{ client_ip }}</dd>
+  </dl>
+  <div class="actions">
+    <button type="button" onclick="history.length > 1 ? history.back() : window.close()">Go back</button>
+    {% if can_proceed %}
+    <form method="post">
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="uri" value="{{ uri }}">
+      <button type="submit" class="primary">Proceed anyway</button>
+    </form>
+    {% endif %}
+  </div>
+  {% if can_proceed %}
+    <p class="warn">Proceeding unblocks {{ host }} (and its subdomains) for this device only, for {{ minutes }} minute{{ minutes|pluralize }}. It may have been blocked for a reason, such as ads, tracking, malware or bypassing filters.</p>
+  {% else %}
+    <p class="warn">If you think this is a mistake, ask your network administrator to allow it.</p>
+  {% endif %}
+
+{% elif state == 'waiting' %}
+  <div class="badge ok"><span class="dot"></span>{% if just_allowed %}Unblocked{% else %}Unblocking{% endif %}</div>
+  <h1>{{ host }}</h1>
+  <p>Allowed for this device until {{ expires_at|time:"H:i" }}. Waiting for your browser to forget the blocked address, which can take up to a minute…</p>
+  <div class="bar"><span></span></div>
+  <div class="actions"><a class="btn" href="{{ target }}">Try now</a></div>
+  <p class="warn">If this page keeps coming back, close the tab and open the site again.</p>
+
+{% elif state == 'expired' %}
+  <div class="badge"><span class="dot"></span>Link expired</div>
+  <h1>{{ host }}</h1>
+  <p>This block page was opened too long ago. Reload it and try again.</p>
+  <div class="actions"><button type="button" onclick="location.reload()">Reload</button></div>
+
+{% else %}
+  <div class="badge info"><span class="dot"></span>DNS Shield</div>
+  <h1>Block page server</h1>
+  <p class="muted">Sites blocked on this network are redirected here.</p>
+{% endif %}
+</main>
+</body>
+</html>

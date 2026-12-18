@@ -1,7 +1,7 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import PropTypes from 'prop-types'
 import Layout from '../../components/Layout'
-import { Plus, Trash2 } from 'lucide-react'
+import { Clock, Plus, Trash2 } from 'lucide-react'
 import { useAlert } from '../../components/Toast'
 
 function getCsrf() {
@@ -42,6 +42,25 @@ export default function Allowlist({ user, allowlist: initial = [] }) {
     await fetch(`/api/blocks/allowlist/${id}`, { method: 'DELETE', headers: { 'X-CSRFToken': getCsrf() } })
     setItems(i => i.filter(x => x.id !== id))
   }
+
+  const [temp, setTemp] = useState([])
+  const loadTemp = () => fetch('/api/blocks/temp-allows')
+    .then(r => (r.ok ? r.json() : []))
+    .then(setTemp)
+    .catch(() => {})
+  useEffect(() => {
+    loadTemp()
+    const t = setInterval(loadTemp, 30000)
+    return () => clearInterval(t)
+  }, [])
+
+  const revoke = async (id) => {
+    if (!(await confirm('Revoke this temporary allow? The site is blocked again for that device within a few seconds.'))) return
+    await fetch(`/api/blocks/temp-allows/${id}`, { method: 'DELETE', headers: { 'X-CSRFToken': getCsrf() } })
+    setTemp(t => t.filter(x => x.id !== id))
+  }
+
+  const minutesLeft = (iso) => Math.max(0, Math.round((new Date(iso) - Date.now()) / 60000))
 
   const filtered = items.filter(i => !search || i.domain.includes(search))
 
@@ -88,6 +107,42 @@ export default function Allowlist({ user, allowlist: initial = [] }) {
             <button onClick={save} className="btn-primary text-xs">Save</button>
             <button onClick={() => setShowAdd(false)} className="btn-ghost text-xs">Cancel</button>
           </div>
+        </div>
+      )}
+
+      {temp.length > 0 && (
+        <div className="card p-0 overflow-hidden mb-4">
+          <div className="px-4 py-3 border-b border-slate-700 flex items-center gap-2">
+            <Clock size={14} className="text-amber-400" />
+            <h3 className="font-semibold text-white text-sm">Temporary allows</h3>
+            <span className="text-xs text-slate-500">Created with "Proceed anyway" on the block page, for one device only</span>
+          </div>
+          <table className="w-full text-sm">
+            <thead className="border-b border-slate-700">
+              <tr className="text-slate-400 text-xs font-medium">
+                <th className="text-left px-4 py-2">Domain</th>
+                <th className="text-left px-4 py-2">Device</th>
+                <th className="text-left px-4 py-2">Was blocked by</th>
+                <th className="text-left px-4 py-2">Expires</th>
+                {isAdmin && <th className="px-4 py-2 text-right w-16">Revoke</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {temp.map(t => (
+                <tr key={t.id} className="border-b border-slate-800/50 hover:bg-slate-700/20">
+                  <td className="px-4 py-2.5 font-mono text-xs text-amber-300">{t.domain}</td>
+                  <td className="px-4 py-2.5 font-mono text-xs text-slate-300">{t.client_ip}</td>
+                  <td className="px-4 py-2.5 text-slate-500 text-xs">{t.reason}</td>
+                  <td className="px-4 py-2.5 text-slate-400 text-xs">in {minutesLeft(t.expires_at)} min</td>
+                  {isAdmin && <td className="px-4 py-2.5 text-right">
+                    <button onClick={() => revoke(t.id)} className="text-slate-600 hover:text-red-400 p-1">
+                      <Trash2 size={13} />
+                    </button>
+                  </td>}
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
 

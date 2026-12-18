@@ -116,3 +116,20 @@ class AppControl(models.Model):
 
     def __str__(self):
         return f"{self.category.name} for {self.group.name}"
+
+
+class TemporaryAllow(models.Model):
+    """A short-lived, per-device exception created from the block page's
+    "Proceed anyway" button. The DNS proxy picks active rows up within a few
+    seconds; expired rows are ignored and pruned."""
+    client_ip = models.GenericIPAddressField()
+    domain = models.CharField(max_length=255, help_text='Host that was blocked; its subdomains are allowed too')
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+    reason = models.CharField(max_length=255, blank=True, help_text='Why it was blocked when the user proceeded')
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.domain} for {self.client_ip} until {self.expires_at}"

@@ -37,6 +37,8 @@ urlpatterns = [
     # Blocks — allowlist
     path('blocks/allowlist', views.AllowlistView.as_view()),
     path('blocks/allowlist/<int:pk>', views.AllowlistDetailView.as_view()),
+    path('blocks/temp-allows', views.TemporaryAllowView.as_view()),
+    path('blocks/temp-allows/<int:pk>', views.TemporaryAllowDetailView.as_view()),
 
     # Adlists
     path('lists', views.AdlistView.as_view()),

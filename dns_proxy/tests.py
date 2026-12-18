@@ -224,3 +224,38 @@ class WireFastPathTests(unittest.TestCase):
         self.assertEqual(len(out.rr), 0)
         self.assertEqual(str(out.q.qname), 'big.example.')
         self.assertIs(wire.truncate_for_udp(b'short', 512), b'short')
+
+
+class BlockPageModeTests(unittest.TestCase):
+    class M:
+        block_page_ip = '192.168.0.50'
+
+    def test_a_points_at_block_page_with_short_ttl(self):
+        from dns_proxy.proxy import BLOCK_PAGE_TTL
+        r = _block_reply(dnslib.DNSRecord.question('ads.example.com', 'A'), 'block_page', self.M)
+        self.assertEqual(str(r.rr[0].rdata), '192.168.0.50')
+        self.assertEqual(r.rr[0].ttl, BLOCK_PAGE_TTL)
+
+    def test_other_types_are_nodata(self):
+        for qt in ('AAAA', 'HTTPS'):
+            r = _block_reply(dnslib.DNSRecord.question('ads.example.com', qt), 'block_page', self.M)
+            self.assertEqual(r.header.rcode, dnslib.RCODE.NOERROR)
+            self.assertEqual(len(r.rr), 0)
+
+    def test_no_ip_falls_back_to_nxdomain(self):
+        class NoIp:
+            block_page_ip = ''
+        r = _block_reply(dnslib.DNSRecord.question('ads.example.com', 'A'), 'block_page', NoIp)
+        self.assertEqual(r.header.rcode, dnslib.RCODE.NXDOMAIN)
+
+
+class TemporaryAllowMatchTests(unittest.TestCase):
+    def test_exact_parent_and_expiry(self):
+        from dns_proxy.proxy import _ClientState, _temp_allow_match
+        now = time.time()
+        st = _ClientState(temp_allow={'10.0.0.5': {'proxysite.com': now + 60, 'old.example': now - 1}})
+        self.assertEqual(_temp_allow_match(st, '10.0.0.5', 'proxysite.com'), 'proxysite.com')
+        self.assertEqual(_temp_allow_match(st, '10.0.0.5', 'WWW.ProxySite.com.'), 'proxysite.com')
+        self.assertIsNone(_temp_allow_match(st, '10.0.0.5', 'notproxysite.com'))
+        self.assertIsNone(_temp_allow_match(st, '10.0.0.5', 'old.example'))
+        self.assertIsNone(_temp_allow_match(st, '10.0.0.6', 'proxysite.com'))

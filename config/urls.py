@@ -1,9 +1,12 @@
 from django.contrib import admin
 from django.urls import path, include, re_path
-from dns import page_views, views
+from dns import block_page, page_views, views
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+
+    # Block page (nginx catch-all for blocked hostnames → here)
+    path('__blockpage__', block_page.block_page_view, name='block-page'),
     path('api/', include('dns.api_urls')),
 
     # DoH / DNS-over-HTTPS endpoints (RFC 8484 & JSON)

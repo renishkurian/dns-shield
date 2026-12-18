@@ -81,10 +81,24 @@ def _check_rate_limit(client_ip: str, limit: int = RATE_LIMIT, window_sec: float
         return allowed
 
 
+# Block-page answers are short-lived so that, after "Proceed anyway", the
+# browser's DNS cache lets go of the block-page address within seconds.
+BLOCK_PAGE_TTL = 10
+
+
 def _block_reply(request: dnslib.DNSRecord, mode: str, matcher=None) -> dnslib.DNSRecord:
-    """Build the reply for a blocked query: nxdomain | refused | null_ip | custom_ip."""
+    """Build the reply for a blocked query: nxdomain | refused | null_ip | custom_ip | block_page."""
     reply = request.reply()
-    if mode == 'refused':
+    if mode == 'block_page':
+        # A → the block-page web server; everything else (AAAA, HTTPS/SVCB…)
+        # NODATA so clients fall back to IPv4 and can't pick up ECH/alt hints.
+        ip = getattr(matcher, 'block_page_ip', '')
+        if ip and request.q.qtype == dnslib.QTYPE.A:
+            reply.add_answer(dnslib.RR(request.q.qname, dnslib.QTYPE.A, ttl=BLOCK_PAGE_TTL,
+                                       rdata=dnslib.A(ip)))
+        elif not ip:
+            reply.header.rcode = dnslib.RCODE.NXDOMAIN
+    elif mode == 'refused':
         reply.header.rcode = dnslib.RCODE.REFUSED
     elif mode in ('null_ip', 'custom_ip'):
         ip_v4 = getattr(matcher, 'block_ip_v4', '0.0.0.0') if mode == 'custom_ip' else '0.0.0.0'
@@ -193,8 +207,8 @@ class DNSShieldResolver(BaseResolver):
 
     # ── helpers ──────────────────────────────────────────────────────────────
 
-    def _blocked(self, request):
-        return _block_reply(request, getattr(self.matcher, 'block_mode', 'nxdomain'), matcher=self.matcher)
+    def _blocked(self, request, mode=None):
+        return _block_reply(request, mode or getattr(self.matcher, 'block_mode', 'nxdomain'), matcher=self.matcher)
 
     def _hit(self, module_key: str):
         inc = getattr(self.matcher, 'increment_module_hit', None)
@@ -280,6 +294,8 @@ class DNSShieldResolver(BaseResolver):
             if rate_state == 'limited':
                 return None, q, rate_state
 
+        if clients.temp_allow and _temp_allow_match(clients, client_ip, q.qname[:-1]):
+            return None, q, rate_state
         group_id = clients.groups.get(client_ip)
         hit = cache.get_cache().get_wire(q, group_id)
         if hit is None:
@@ -364,11 +380,11 @@ class DNSShieldResolver(BaseResolver):
         def ms():
             return (time.monotonic() - start) * 1000
 
-        def blocked(module, status, rule, resolved_by, pattern_id=None, domain_rule=None, group=None):
+        def blocked(module, status, rule, resolved_by, pattern_id=None, domain_rule=None, group=None, mode=None):
             if module:
                 self._hit(module)
             _emit(domain, log_ip, status, qtype, rule, ms(), resolved_by=resolved_by)
-            reply = self._blocked(request)
+            reply = self._blocked(request, mode)
             # Remember the decision: repeats are answered by the fast path
             # without evaluating any rules (cleared on every rules reload).
             dns_cache.put_verdict(request, reply, group, {
@@ -429,8 +445,17 @@ class DNSShieldResolver(BaseResolver):
 
         # 0.07 Canary domains (prevent DoH and Apple iCloud Private Relay bypass)
         if getattr(m, 'canary_blocking_enabled', True) and domain_lower in CANARY_DOMAINS:
+            # Always NXDOMAIN: browsers and iCloud only stand down on a negative
+            # answer, so an IP (null_ip / custom_ip / block_page) would defeat it.
             return blocked('canary', 'blocked_domain', 'Canary (DoH/iCloud Bypass)', 'Blocked (Canary)',
-                           group=clients.groups.get(client_ip))
+                           group=clients.groups.get(client_ip), mode='nxdomain')
+
+        # 0.08 "Proceed anyway" from the block page — a per-device, time-limited
+        # exception. Never cached: the cache is shared by every client in a group.
+        temp_rule = _temp_allow_match(clients, client_ip, domain_lower)
+        if temp_rule:
+            reply = _forward(m, request, up_host, up_port)
+            return forwarded(reply, 'Allowed (Block page: proceed)', rule=f'Temporary allow: {temp_rule}')
 
         # 0.1 Resolve identity (group) — from the in-memory client map, no DB hit
         group_id = clients.groups.get(client_ip)
@@ -611,14 +636,39 @@ CLIENT_STATE_TTL = 5.0
 
 
 class _ClientState:
-    __slots__ = ('blocked', 'bypass', 'tor', 'groups', 'loaded_at')
+    __slots__ = ('blocked', 'bypass', 'tor', 'groups', 'temp_allow', 'loaded_at')
 
-    def __init__(self, blocked=frozenset(), bypass=frozenset(), tor=frozenset(), groups=None, loaded_at=0.0):
+    def __init__(self, blocked=frozenset(), bypass=frozenset(), tor=frozenset(), groups=None, loaded_at=0.0,
+                 temp_allow=None):
         self.blocked = blocked
         self.bypass = bypass
         self.tor = tor
         self.groups = groups or {}
+        # client_ip → {domain: expires_at (epoch seconds)}
+        self.temp_allow = temp_allow or {}
         self.loaded_at = loaded_at
+
+    def copy(self, loaded_at):
+        return _ClientState(self.blocked, self.bypass, self.tor, self.groups, loaded_at, self.temp_allow)
+
+
+def _temp_allow_match(clients: '_ClientState', client_ip: str, domain: str) -> str | None:
+    """Return the temporarily-allowed domain covering `domain` for this client
+    (exact host or a parent of it), or None."""
+    entries = clients.temp_allow.get(client_ip)
+    if not entries:
+        return None
+    now = time.time()
+    name = domain.lower().rstrip('.')
+    while name:
+        exp = entries.get(name)
+        if exp is not None and exp > now:
+            return name
+        dot = name.find('.')
+        if dot < 0:
+            return None
+        name = name[dot + 1:]
+    return None
 
 
 _client_state_value = _ClientState()
@@ -639,7 +689,17 @@ def _load_client_state() -> _ClientState:
             tor.add(ip)
         if group_id is not None:
             groups[ip] = group_id
-    return _ClientState(frozenset(blocked), frozenset(bypass), frozenset(tor), groups, time.monotonic())
+    temp_allow = {}
+    try:
+        from django.utils import timezone
+        from blocks.models import TemporaryAllow
+        for ip, dom, exp in TemporaryAllow.objects.filter(expires_at__gt=timezone.now()).values_list(
+                'client_ip', 'domain', 'expires_at'):
+            temp_allow.setdefault(ip, {})[dom] = exp.timestamp()
+    except Exception as exc:  # table missing before migrate, etc.
+        logger.debug(f"temporary allows not loaded: {exc}")
+    return _ClientState(frozenset(blocked), frozenset(bypass), frozenset(tor), groups, time.monotonic(),
+                        temp_allow)
 
 
 def _client_state() -> _ClientState:
@@ -664,7 +724,7 @@ def _client_state() -> _ClientState:
         except Exception as exc:
             logger.error(f"Failed to refresh client state: {exc}")
             # Keep serving the old snapshot; retry after another TTL.
-            st = _ClientState(st.blocked, st.bypass, st.tor, st.groups, time.monotonic())
+            st = st.copy(time.monotonic())
         _client_state_value = st
         return st
     finally:
@@ -705,7 +765,7 @@ class StateRefresher:
 def invalidate_client_state():
     global _client_state_value
     st = _client_state_value
-    _client_state_value = _ClientState(st.blocked, st.bypass, st.tor, st.groups, 0.0 if st.loaded_at == 0.0 else 1e-9)
+    _client_state_value = st.copy(0.0 if st.loaded_at == 0.0 else 1e-9)
 
 
 def _is_client_blocked(client_ip: str) -> bool:

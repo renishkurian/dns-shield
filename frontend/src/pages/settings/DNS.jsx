@@ -226,7 +226,25 @@ export default function DNSSettings({ user, settings: initial = {} }) {
       key: 'block_mode',
       label: 'Block Response Mode',
       placeholder: 'nxdomain',
-      desc: 'How blocked queries are answered: nxdomain | refused | null_ip | custom_ip',
+      desc: 'How blocked queries are answered: nxdomain | refused | null_ip | custom_ip | block_page (show a block page with an optional "Proceed anyway" button)',
+    },
+    {
+      key: 'block_page_ip',
+      label: 'Block Page IP',
+      placeholder: 'auto (this host)',
+      desc: 'IPv4 of the web server that shows the block page when Block Response Mode is block_page. Empty = this host\'s LAN address',
+    },
+    {
+      key: 'block_page_allow_proceed',
+      label: 'Block Page: Allow "Proceed anyway"',
+      placeholder: 'true',
+      desc: 'true = users can unblock a site for their own device from the block page; false = the page only explains the block',
+    },
+    {
+      key: 'block_page_proceed_minutes',
+      label: 'Block Page: Proceed Duration (min)',
+      placeholder: '60',
+      desc: 'How long a site stays unblocked for that device after "Proceed anyway" (1–1440)',
     },
     {
       key: 'block_ip_v4',

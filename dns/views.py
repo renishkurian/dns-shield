@@ -793,6 +793,33 @@ class AllowlistDetailView(APIView):
             return Response({'error': 'Not found'}, status=404)
 
 
+class TemporaryAllowView(APIView):
+    """Active "Proceed anyway" exceptions created from the block page."""
+    def get_permissions(self):
+        if self.request.method == 'GET':
+            return [IsAuthenticated()]
+        return [IsAdminRole()]
+
+    def get(self, request):
+        from blocks.models import TemporaryAllow
+        rows = TemporaryAllow.objects.filter(expires_at__gt=dj_timezone.now()).values(
+            'id', 'client_ip', 'domain', 'created_at', 'expires_at', 'reason')
+        return Response(list(rows))
+
+
+class TemporaryAllowDetailView(APIView):
+    permission_classes = [IsAdminRole]
+
+    def delete(self, request, pk):
+        from blocks.models import TemporaryAllow
+        deleted, _ = TemporaryAllow.objects.filter(pk=pk).delete()
+        if not deleted:
+            return Response({'error': 'Not found'}, status=404)
+        # The proxy re-reads temporary allows every few seconds (their answers
+        # are never cached), so nothing else needs reloading.
+        return Response(status=204)
+
+
 # ─── ADLISTS ──────────────────────────────────────────────────────────────────
 
 class AdlistView(APIView):
