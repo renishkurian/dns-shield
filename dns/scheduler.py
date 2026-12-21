@@ -9,67 +9,67 @@ logger = logging.getLogger(__name__)
 
 _scheduler = None
 
+# Not strftime('%a'), which depends on the locale.
+DAY_NAMES = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+
+
+def rule_is_active(rule, now) -> bool:
+    """
+    Whether a rule's window covers `now` (local time). A window that passes
+    midnight belongs to the day it starts: Fri 22:00-06:00 runs into Saturday.
+    """
+    days = [d.strip() for d in rule.days.split(',')]
+    clock = now.time()
+    today = DAY_NAMES[now.weekday()] in days
+    yesterday = DAY_NAMES[now.weekday() - 1] in days
+    if rule.start_time <= rule.end_time:
+        return today and rule.start_time <= clock <= rule.end_time
+    return (today and clock >= rule.start_time) or (yesterday and clock <= rule.end_time)
+
 
 def check_scheduled_rules():
     """
-    Check all scheduled rules and enable/disable target blocks.
-    Runs every minute.
+    Switch scheduled blocks on and off, in the machine's own timezone.
+    Runs every minute. A target shared by several rules is on if any is active.
     """
     from dns.models import ScheduledRule, SystemEvent
     from blocks.models import BlockedDomain, Pattern, AppControl
     from dns.views import _reload_matcher
 
-    now = dj_timezone.now()
-    current_time = now.time()
-    current_day = now.strftime('%a')  # Mon, Tue, etc.
+    lookups = {
+        'domain': (BlockedDomain, 'domain'),
+        'pattern': (Pattern, 'name'),
+        'app_category': (AppControl, 'category__name'),
+    }
+    now = dj_timezone.now().astimezone(host_timezone())
+    targets = {}
+    for rule in ScheduledRule.objects.filter(enabled=True):
+        if rule.rule_type in lookups:
+            targets.setdefault((rule.rule_type, rule.target, rule.group_id), []).append(rule)
 
-    rules = ScheduledRule.objects.filter(enabled=True)
     changed = False
-
-    for rule in rules:
-        if current_day not in rule.days:
-            continue
-
-        is_active = False
-        if rule.start_time <= rule.end_time:
-            is_active = rule.start_time <= current_time <= rule.end_time
-        else:
-            is_active = current_time >= rule.start_time or current_time <= rule.end_time
-
+    for (rule_type, target, group_id), rules in targets.items():
         try:
-            if rule.rule_type == 'domain':
-                targets = BlockedDomain.objects.filter(domain=rule.target, group=rule.group)
-                for t in targets:
-                    if t.enabled != is_active:
-                        t.enabled = is_active
-                        t.save()
-                        changed = True
-            elif rule.rule_type == 'pattern':
-                targets = Pattern.objects.filter(name=rule.target, group=rule.group)
-                for t in targets:
-                    if t.enabled != is_active:
-                        t.enabled = is_active
-                        t.save()
-                        changed = True
-            elif rule.rule_type == 'app_category':
-                targets = AppControl.objects.filter(category__name=rule.target, group=rule.group)
-                for t in targets:
-                    if t.enabled != is_active:
-                        t.enabled = is_active
-                        t.save()
-                        changed = True
-
-            if changed:
-                msg = f"Schedule '{rule.name}' {'activated' if is_active else 'deactivated'} for {rule.target}"
-                logger.info(msg)
-                SystemEvent.objects.create(
-                    type='schedule_event',
-                    message=msg,
-                    severity='info',
-                    data={'rule_id': rule.id, 'active': is_active},
-                )
+            active = [r for r in rules if rule_is_active(r, now)]
+            model, field = lookups[rule_type]
+            updated = (model.objects.filter(**{field: target}, group_id=group_id)
+                       .exclude(enabled=bool(active)))
+            ids = list(updated.values_list('id', flat=True))
+            if not ids:
+                continue
+            model.objects.filter(id__in=ids).update(enabled=bool(active))
+            changed = True
+            rule = (active or rules)[0]
+            msg = f"Schedule '{rule.name}' {'activated' if active else 'deactivated'} for {target}"
+            logger.info(msg)
+            SystemEvent.objects.create(
+                type='schedule_event',
+                message=msg,
+                severity='info',
+                data={'rule_id': rule.id, 'active': bool(active)},
+            )
         except Exception as e:
-            logger.error(f'Error applying schedule rule {rule.id}: {str(e)}')
+            logger.error(f'Error applying schedule for {target}: {e}')
 
     if changed:
         _reload_matcher()

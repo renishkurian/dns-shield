@@ -177,6 +177,7 @@ export default function Schedules({ user, schedules: initialArr = [], groups = [
                   </div>
                 </div>
                 <div>
+                  <p className="text-xs text-slate-500 mb-4">Times use the DNS Shield server's local time. An end time earlier than the start runs into the next day.</p>
                   <label className="label">Active Days</label>
                   <div className="flex justify-between gap-1">
                     {DAYS.map(d => (
