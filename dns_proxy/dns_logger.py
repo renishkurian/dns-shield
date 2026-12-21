@@ -112,14 +112,13 @@ def _flush(QueryLog, batch) -> bool:
     # Phase 24: alert on malware/threat hits in the batch (one alert per domain+client)
     threats = {(row[0], row[1]) for row in batch if row[2] == 'blocked_ai'}
     if threats:
-        import asyncio
-        from dns.alerts import notify_event
+        from dns.alerts import send_event
         for domain, client in threats:
             msg = f"Threat detected! Blocked {domain} from {client} via AI Heuristics."
             try:
-                asyncio.run(notify_event('malware_hit', msg, {'domain': domain, 'client': client}))
-            except Exception:
-                pass
+                send_event('malware_hit', msg, {'domain': domain, 'client': client})
+            except Exception as exc:
+                logger.warning(f"Threat alert failed: {exc}")
     return True
 
 

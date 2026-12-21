@@ -6,7 +6,13 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = os.environ.get('SECRET_KEY', 'dns-shield-dev-secret-change-in-production')
+# Signs logins. Production keeps its own in .secret_key (git-ignored); the default is public.
+_secret_file = BASE_DIR / '.secret_key'
+SECRET_KEY = (
+    os.environ.get('SECRET_KEY')
+    or (_secret_file.read_text().strip() if _secret_file.exists() else '')
+    or 'dns-shield-dev-secret-change-in-production'
+)
 
 DEBUG = os.environ.get('DEBUG', 'false').lower() == 'true'
 

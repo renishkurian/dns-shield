@@ -108,5 +108,9 @@ class FallbackTests(TestCase):
         sleep.assert_not_called()
 
     def test_key_is_hidden_from_settings(self):
-        out = ai_service.hide_fallback_key({'ai_fallback_api_key': 'secret', 'x': '1'})
-        self.assertEqual(out, {'x': '1', 'ai_fallback_has_key': 'true'})
+        self.configure(ai_api_key='secret-main', api_token_1='secret-token', x='1')
+        ai_service.save_claude_browser_accounts([{'id': 'a', 'session_key': 'secret-cookie'}])
+        out = ai_service.public_settings()
+        self.assertNotIn('secret', str(out))
+        self.assertNotIn('test-key', str(out))
+        self.assertEqual((out['x'], out['ai_has_key'], out['ai_fallback_has_key']), ('1', 'true', 'true'))

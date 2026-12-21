@@ -40,6 +40,7 @@ export default function AI({ user: currentUser }) {
   const [enabled, setEnabled] = useState(false)
   const [provider, setProvider] = useState('openai')
   const [apiKey, setApiKey] = useState('')
+  const [hasKey, setHasKey] = useState(false)
   const [model, setModel] = useState('')
   const [fbEnabled, setFbEnabled] = useState(false)
   const [fbUrl, setFbUrl] = useState('')
@@ -78,7 +79,7 @@ export default function AI({ user: currentUser }) {
       .then(data => {
         setEnabled(data.ai_enabled === 'true')
         setProvider(data.ai_provider || 'openai')
-        setApiKey(data.ai_api_key || '')
+        setHasKey(data.ai_has_key === 'true')
         setModel(data.ai_model || '')
         setFbEnabled(data.ai_fallback_enabled === 'true')
         setFbUrl(data.ai_fallback_base_url || '')
@@ -104,12 +105,12 @@ export default function AI({ user: currentUser }) {
         body: JSON.stringify({
           ai_enabled: enabled ? 'true' : 'false',
           ai_provider: provider,
-          ai_api_key: apiKey,
           ai_model: model || meta.modelHint,
           ai_fallback_enabled: fbEnabled ? 'true' : 'false',
           ai_fallback_base_url: fbUrl.trim(),
           ai_fallback_model: fbModel.trim(),
-          // The server never sends the key back, so only send it when it was retyped
+          // The server never sends keys back, so only send one when it was retyped
+          ...(apiKey.trim() ? { ai_api_key: apiKey.trim() } : {}),
           ...(fbKey.trim() ? { ai_fallback_api_key: fbKey.trim() } : {}),
           ai_auto_enabled: autoEnabled ? 'true' : 'false',
           ai_auto_quarantine_enabled: autoQuarantine ? 'true' : 'false',
@@ -119,6 +120,10 @@ export default function AI({ user: currentUser }) {
       if (!res.ok) {
         setErr('Failed to save settings.')
       } else {
+        if (apiKey.trim()) {
+          setHasKey(true)
+          setApiKey('')
+        }
         if (fbKey.trim()) {
           setFbHasKey(true)
           setFbKey('')
@@ -327,7 +332,7 @@ export default function AI({ user: currentUser }) {
                 <input
                   type="password"
                   className="input w-full"
-                  placeholder={provider === 'openrouter' ? 'sk-or-...' : 'sk-...'}
+                  placeholder={hasKey ? 'Leave blank to keep current key' : provider === 'openrouter' ? 'sk-or-...' : 'sk-...'}
                   value={apiKey}
                   onChange={e => setApiKey(e.target.value)}
                 />

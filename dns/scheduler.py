@@ -121,6 +121,29 @@ def cleanup_old_query_logs():
         logger.info('Purged %s query logs older than %s days', total, days)
 
 
+def update_blocklists():
+    """Refresh every enabled blocklist. A list that fails keeps its current domains."""
+    import asyncio
+
+    from gravity.updater import run_gravity_update
+    asyncio.run(run_gravity_update())
+
+
+def check_health():
+    from dns.health_alerts import run_health_checks
+    run_health_checks()
+
+
+def host_timezone():
+    """The machine's own timezone. Django sets TZ to UTC, which hides it from APScheduler."""
+    from zoneinfo import ZoneInfo
+    try:
+        with open('/etc/localtime', 'rb') as f:
+            return ZoneInfo.from_file(f)
+    except (OSError, ValueError):
+        return ZoneInfo('UTC')
+
+
 def start_scheduler():
     global _scheduler
     if _scheduler is not None:
@@ -136,8 +159,19 @@ def start_scheduler():
         id='query_log_retention',
         replace_existing=True,
     )
+    _scheduler.add_job(
+        update_blocklists,
+        'cron',
+        hour=3,
+        minute=30,
+        timezone=host_timezone(),
+        misfire_grace_time=3600,
+        id='blocklist_update',
+        replace_existing=True,
+    )
+    _scheduler.add_job(check_health, 'interval', hours=1, id='health_checks', replace_existing=True)
     _scheduler.start()
-    logger.info('DNS Shield background scheduler started (rules + AI + log retention).')
+    logger.info('DNS Shield background scheduler started (rules + AI + log retention + blocklists + health).')
     return _scheduler
 
 

@@ -203,15 +203,10 @@ def _upsert_host(info):
 
 
 def _notify_new_device(client):
-    from dns.alerts import notify_event
-    import asyncio
+    from dns.alerts import send_event
     msg = f"New device detected: {client.name or client.hostname or client.ip}"
     try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            loop.create_task(notify_event('new_device', msg, {'client_id': client.id, 'ip': client.ip}))
-        else:
-            asyncio.run(notify_event('new_device', msg, {'client_id': client.id, 'ip': client.ip}))
+        send_event('new_device', msg, {'client_id': client.id, 'ip': client.ip})
     except Exception:
         pass
 

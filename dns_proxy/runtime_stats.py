@@ -46,7 +46,7 @@ def _rss_mb() -> float | None:
 
 
 def snapshot(matcher=None) -> dict:
-    from dns_proxy import cache, dns_logger, proxy
+    from dns_proxy import cache, dns_logger, forwarder, proxy
 
     now_mono = time.monotonic()
     _qps_samples.append((now_mono, _queries_total))
@@ -65,6 +65,7 @@ def snapshot(matcher=None) -> dict:
         'threads': threading.active_count(),
         'queries_total': _queries_total,
         'queries_per_second': qps,
+        'upstream_timeouts': forwarder.upstream_timeouts,
         'cache': cache.get_cache().stats(),
         'prefetch': dict(proxy.prefetch_stats),
         'log_queue_depth': dns_logger._queue.qsize(),

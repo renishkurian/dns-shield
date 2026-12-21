@@ -1119,12 +1119,13 @@ class SettingsView(APIView):
         return [IsAdminRole()]
 
     def get(self, request):
-        from dns.ai_service import hide_fallback_key
-        settings = {s.key: s.value for s in SystemSetting.objects.all()}
-        return Response(hide_fallback_key(settings))
+        from dns.ai_service import public_settings
+        return Response(public_settings())
 
     def patch(self, request):
         for key, value in request.data.items():
+            if key in ('ai_has_key', 'ai_fallback_has_key'):
+                continue  # read-only flags, echoed back by pages that save every setting
             SystemSetting.objects.update_or_create(key=key, defaults={'value': str(value)})
         _reload_matcher()
         return Response({'ok': True})
@@ -1773,24 +1774,15 @@ class ClaudeBrowserAccountListView(APIView):
     permission_classes = [IsAdminRole]
 
     def get(self, request):
-        from dns.ai_service import get_claude_browser_accounts
+        from dns.ai_service import get_claude_browser_accounts, public_claude_account
         accounts = get_claude_browser_accounts()
-        # Mask session keys in list responses
-        safe = []
-        for a in accounts:
-            sk = a.get('session_key') or ''
-            safe.append({
-                **a,
-                'session_key_masked': (sk[:12] + '…') if len(sk) > 12 else ('***' if sk else ''),
-                'has_session_key': bool(sk),
-            })
-        return Response(safe)
+        return Response([public_claude_account(a) for a in accounts])
 
     def post(self, request):
-        from dns.ai_service import upsert_claude_account
+        from dns.ai_service import public_claude_account, upsert_claude_account
         try:
             account = upsert_claude_account(request.data)
-            return Response(account, status=201)
+            return Response(public_claude_account(account), status=201)
         except ValueError as e:
             return Response({'error': str(e)}, status=400)
 
@@ -1799,7 +1791,7 @@ class ClaudeBrowserAccountDetailView(APIView):
     permission_classes = [IsAdminRole]
 
     def patch(self, request, account_id):
-        from dns.ai_service import upsert_claude_account, get_claude_browser_accounts
+        from dns.ai_service import get_claude_browser_accounts, public_claude_account, upsert_claude_account
         data = dict(request.data)
         # Keep existing session_key if client sent blank (masked edit)
         if not (data.get('session_key') or '').strip():
@@ -1808,7 +1800,7 @@ class ClaudeBrowserAccountDetailView(APIView):
                 data['session_key'] = existing.get('session_key', '')
         try:
             account = upsert_claude_account(data, account_id=account_id)
-            return Response(account)
+            return Response(public_claude_account(account))
         except ValueError as e:
             return Response({'error': str(e)}, status=400)
 

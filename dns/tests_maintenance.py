@@ -1,0 +1,136 @@
+"""Blocklist updates, health alerts, hidden secrets, block page POSTs.
+Run: python manage.py test dns.tests_maintenance"""
+import asyncio
+import json
+import tempfile
+from datetime import timedelta
+from pathlib import Path
+from unittest import mock
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase, TransactionTestCase
+from django.utils import timezone
+
+from blocks.models import Adlist, GravityDomain
+from dns import alerts, health_alerts
+from dns.models import AIUsageLog, SystemEvent, SystemSetting
+from gravity import updater
+
+
+class SpecialRuleTests(TestCase):
+    def test_only_rules_gravity_cannot_hold(self):
+        text = '! c\n||plain.com^\n@@||ok.com^|\n||x.com^$important\nsite.com##.ad\n/re[0-9]/\n'
+        self.assertEqual(updater.special_rules(text),
+                         ['@@||ok.com^|', '||ok.com^', '||x.com^$important', '/re[0-9]/'])
+        self.assertEqual(updater.parse_list(text), {'plain.com'})
+
+    def test_plain_lists_have_none(self):
+        self.assertEqual(updater.special_rules('# c\n127.0.0.1 localhost\n0.0.0.0 a.com\nb.com\n'), [])
+        self.assertEqual(updater.parse_list('0.0.0.0 a.com\nb.com\nsub_x.c-d.com\n'),
+                         {'a.com', 'b.com', 'sub_x.c-d.com'})
+
+
+class SaveDomainsTests(TestCase):
+    def setUp(self):
+        self.adlist = Adlist.objects.create(url='http://l/1', name='one')
+
+    def stored(self):
+        return set(GravityDomain.objects.filter(adlist=self.adlist).values_list('domain', flat=True))
+
+    def test_applies_only_differences(self):
+        updater._save_domains(self.adlist, {'a.com', 'b.com'})
+        kept = GravityDomain.objects.get(domain='b.com').id
+        updater._save_domains(self.adlist, {'b.com', 'c.com'})
+        self.assertEqual(self.stored(), {'b.com', 'c.com'})
+        self.assertEqual(GravityDomain.objects.get(domain='b.com').id, kept)
+
+    def test_broken_downloads_keep_the_list(self):
+        full = {f'd{i}.com' for i in range(1500)}
+        updater._save_domains(self.adlist, full)
+        for bad in (set(), {'only.com'}):
+            with self.assertRaises(ValueError):
+                updater._save_domains(self.adlist, bad)
+        self.assertEqual(self.stored(), full)
+
+
+class UpdateRunTests(TransactionTestCase):
+    def test_one_failing_list_does_not_stop_the_rest(self):
+        import httpx
+        good = Adlist.objects.create(url='http://l/good', name='good')
+        gone = Adlist.objects.create(url='http://l/gone', name='gone')
+        GravityDomain.objects.create(domain='old.com', adlist=gone)
+
+        def serve(request):
+            if request.url.path == '/gone':
+                return httpx.Response(410)
+            return httpx.Response(200, text='||new.com^\n@@||fine.com^\n')
+
+        client = httpx.AsyncClient
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(updater, '_filters_dir', return_value=Path(folder)), \
+                mock.patch.object(updater, 'broadcast', mock.AsyncMock()), \
+                mock.patch.object(updater.httpx, 'AsyncClient',
+                                  lambda **k: client(transport=httpx.MockTransport(serve))):
+            asyncio.run(updater.run_gravity_update())
+            self.assertEqual((Path(folder) / f'adlist_{good.id}.txt').read_text(), '@@||fine.com^\n||fine.com^')
+        self.assertEqual(set(GravityDomain.objects.values_list('domain', flat=True)), {'new.com', 'old.com'})
+        gone.refresh_from_db()
+        good.refresh_from_db()
+        self.assertIn('410', gone.last_error)
+        self.assertIsNotNone(good.last_updated)
+
+    def test_async_alert_reaches_the_database(self):
+        asyncio.run(alerts.notify_event('gravity_fail', 'x'))
+        self.assertEqual(SystemEvent.objects.get().severity, 'critical')
+
+
+class HealthTests(TestCase):
+    def run_checks(self, stats=None):
+        stats = stats or {'started_at': 1, 'queries_total': 100, 'upstream_timeouts': 0}
+        with mock.patch('dns_proxy.runtime_stats.read', return_value=stats):
+            health_alerts.run_health_checks()
+        return list(SystemEvent.objects.order_by('id').values_list('data__check', flat=True))
+
+    def test_healthy_is_silent(self):
+        Adlist.objects.create(url='http://l/1', name='one', last_updated=timezone.now())
+        self.assertEqual(self.run_checks(), [])
+
+    def test_stale_list_alerts_once_then_again_after_recovery(self):
+        adlist = Adlist.objects.create(url='http://l/1', name='one', last_updated=timezone.now() - timedelta(days=9))
+        self.run_checks()
+        self.assertEqual(self.run_checks(), ['lists'])
+        Adlist.objects.filter(id=adlist.id).update(last_updated=timezone.now())
+        self.run_checks()
+        Adlist.objects.filter(id=adlist.id).update(last_updated=None)
+        self.assertEqual(self.run_checks(), ['lists', 'lists'])
+
+    def test_ai_failures(self):
+        for _ in range(3):
+            AIUsageLog.objects.create(feature='f', provider='claude_browser', status='error')
+        AIUsageLog.objects.create(feature='f', provider='fallback', status='ok')
+        self.assertEqual(self.run_checks(), ['ai'])
+        self.assertIn('fallback AI is answering', SystemEvent.objects.get().message)
+
+    def test_timeouts_use_the_change_since_last_check(self):
+        self.run_checks({'started_at': 1, 'queries_total': 100000, 'upstream_timeouts': 500})
+        self.assertEqual(self.run_checks({'started_at': 1, 'queries_total': 101000, 'upstream_timeouts': 510}), [])
+        self.assertEqual(self.run_checks({'started_at': 1, 'queries_total': 102000, 'upstream_timeouts': 600}), ['dns'])
+
+
+class WebTests(TestCase):
+    def test_settings_hide_secrets_from_users(self):
+        for key in ('ai_api_key', 'ai_fallback_api_key', 'api_token_1', 'ai_claude_browser_accounts'):
+            SystemSetting.objects.create(key=key, value='SECRET')
+        user = get_user_model().objects.create_user('viewer', password='x')
+        self.client.force_login(user)
+        response = self.client.get('/api/settings')
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'SECRET')
+        self.assertEqual(response.json()['ai_has_key'], 'true')
+
+    def test_app_posts_to_blocked_sites_are_quiet(self):
+        post = lambda data: self.client.post('/__blockpage__', data, headers={'X-Blocked-Host': 'ads.example'})
+        self.assertEqual(post({'v': '1'}).status_code, 204)
+        self.assertEqual(self.client.post('/__blockpage__', json.dumps({}), content_type='application/json',
+                                          headers={'X-Blocked-Host': 'ads.example'}).status_code, 204)
+        self.assertEqual(post({'token': 'forged'}).status_code, 400)

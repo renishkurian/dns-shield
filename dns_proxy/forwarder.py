@@ -17,6 +17,7 @@ _local = threading.local()
 
 UDP_TIMEOUT = 5.0
 TCP_TIMEOUT = 5.0
+upstream_timeouts = 0  # since start; published in runtime_stats
 
 
 def _family(host: str) -> int:
@@ -78,6 +79,8 @@ def forward(request: dnslib.DNSRecord, host: str, port: int) -> dnslib.DNSRecord
                 logger.warning(f"TCP retry failed for {request.q.qname}: {exc}")
         return reply
     except socket.timeout:
+        global upstream_timeouts
+        upstream_timeouts += 1
         logger.warning(f"Upstream DNS timeout for {request.q.qname}")
         reply = request.reply()
         reply.header.rcode = dnslib.RCODE.SERVFAIL

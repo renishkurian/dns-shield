@@ -15,6 +15,7 @@ const EVENT_TYPES = [
   { id: 'malware_hit', label: 'Threat Blocked', icon: ShieldAlert, desc: 'AI heuristic or threat feed match' },
   { id: 'new_device', label: 'New Device', icon: Wifi, desc: 'Network scanner found a new IP' },
   { id: 'shield_expire', label: 'Shield Expiry', icon: Bell, desc: 'Temporary disable period finished' },
+  { id: 'system_health', label: 'DNS Shield Problem', icon: AlertCircle, desc: 'Old blocklists, failing AI, DNS timeouts or low disk space' },
   { id: 'gravity_fail', label: 'Gravity Error', icon: Database, desc: 'Adlist update fetch failed' },
 ]
 

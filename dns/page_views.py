@@ -289,10 +289,8 @@ def _threat_feeds_props(request):
 
 
 def _settings_dns_props(request):
-    from dns.models import SystemSetting
-    from dns.ai_service import hide_fallback_key
-    settings = {s.key: s.value for s in SystemSetting.objects.all()}
-    return {'settings': hide_fallback_key(settings)}
+    from dns.ai_service import public_settings
+    return {'settings': public_settings()}
 
 
 def _log_exclusions_props(request):

@@ -12,7 +12,7 @@ import logging
 from datetime import timedelta
 
 from django.core import signing
-from django.http import HttpResponseNotAllowed
+from django.http import HttpResponse, HttpResponseNotAllowed
 from django.shortcuts import render
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -135,6 +135,9 @@ def block_page_view(request):
         return _render(request, ctx, status=200)
 
     if request.method == 'POST':
+        if 'token' not in request.POST:
+            # An app posting to a blocked site, not our "Proceed anyway" form.
+            return HttpResponse(status=204)
         return _proceed(request, host, client_ip, ctx)
 
     allow = _active_allow(host, client_ip)

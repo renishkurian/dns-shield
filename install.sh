@@ -66,6 +66,9 @@ $PYTHON manage.py createsuperuser \
     --email admin@localhost 2>/dev/null || echo "  Admin user already exists"
 
 # Re-apply ownership after root-run migrate/collectstatic/npm create root-owned files
+if [ ! -f "$APP_DIR/.secret_key" ]; then
+  (umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(50))" > "$APP_DIR/.secret_key")
+fi
 chown -R www-data:www-data "$APP_DIR"
 # Proxy runs as root and must still append to proxy.log
 chmod 775 "$APP_DIR/logs"

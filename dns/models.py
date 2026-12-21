@@ -141,6 +141,7 @@ class AlertConfig(models.Model):
         ('shield_expire', 'Shield Disable Expired'),
         ('gravity_fail', 'Gravity Update Failed'),
         ('high_volume', 'Unusually High Query Volume'),
+        ('system_health', 'DNS Shield Problem'),
     ]
     CHANNELS = [('email', 'Email'), ('slack', 'Slack'), ('telegram', 'Telegram'), ('webhook', 'Webhook')]
     event_type = models.CharField(max_length=30, choices=EVENT_TYPES)

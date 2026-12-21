@@ -74,11 +74,30 @@ def get_ai_fallback_config() -> dict | None:
     return config if all(config.values()) else None
 
 
-def hide_fallback_key(settings: dict) -> dict:
-    """Replace the fallback key with a has-key flag before settings reach a browser."""
-    settings = dict(settings)
-    settings['ai_fallback_has_key'] = 'true' if settings.pop('ai_fallback_api_key', '') else 'false'
-    return settings
+# Settings that must never reach a browser. Any logged-in user can read settings.
+HIDDEN_SETTINGS = frozenset({ACCOUNTS_KEY, 'ai_api_key', 'ai_fallback_api_key', 'health_alert_state'})
+
+
+def public_settings() -> dict:
+    """All settings that are safe to show, plus has-key flags for the hidden AI keys."""
+    settings = dict(SystemSetting.objects.values_list('key', 'value'))
+    flags = {
+        'ai_has_key': 'true' if settings.get('ai_api_key') else 'false',
+        'ai_fallback_has_key': 'true' if settings.get('ai_fallback_api_key') else 'false',
+    }
+    visible = {k: v for k, v in settings.items()
+               if k not in HIDDEN_SETTINGS and not k.startswith('api_token_')}
+    return {**visible, **flags}
+
+
+def public_claude_account(account: dict) -> dict:
+    """A Claude account without its session key."""
+    key = account.get('session_key') or ''
+    return {
+        **{k: v for k, v in account.items() if k != 'session_key'},
+        'session_key_masked': (key[:12] + '…') if len(key) > 12 else ('***' if key else ''),
+        'has_session_key': bool(key),
+    }
 
 
 def get_claude_browser_accounts() -> list:

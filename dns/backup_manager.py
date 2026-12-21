@@ -53,7 +53,7 @@ REPLACE_WIPE_ORDER = [
     BlockGroup,
 ]
 
-RUNTIME_SETTING_KEYS = frozenset({'matcher_reload_token'})
+RUNTIME_SETTING_KEYS = frozenset({'matcher_reload_token', 'health_alert_state'})
 
 
 class BackupError(ValueError):
