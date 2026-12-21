@@ -11,6 +11,8 @@ from dnslib import RR, QTYPE, A, AAAA, CNAME
 
 logger = logging.getLogger('dns_proxy')
 
+SVCB = 64  # not named in dnslib
+
 
 def _normalize_hostname(value: str) -> str:
     """Strip scheme/path from pasted URLs so lookups match real DNS queries."""
@@ -126,14 +128,14 @@ class LocalDnsStore:
                 if qtype in (QTYPE.A, QTYPE.ANY):
                     reply.add_answer(RR(domain, QTYPE.A, rdata=A(ip), ttl=ttl))
                     return reply, ip, 'Local DNS'
-                if qtype == QTYPE.AAAA:
-                    # Name exists locally but no AAAA — NODATA
+                if qtype in (QTYPE.AAAA, QTYPE.HTTPS, SVCB):
+                    # Local name: NODATA, or public records would point clients elsewhere
                     return reply, None, 'Local DNS'
             else:
                 if qtype in (QTYPE.AAAA, QTYPE.ANY):
                     reply.add_answer(RR(domain, QTYPE.AAAA, rdata=AAAA(ip), ttl=ttl))
                     return reply, ip, 'Local DNS'
-                if qtype == QTYPE.A:
+                if qtype in (QTYPE.A, QTYPE.HTTPS, SVCB):
                     return reply, None, 'Local DNS'
 
         return None

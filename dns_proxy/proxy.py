@@ -2,6 +2,7 @@
 DNS proxy core — DNSShieldResolver + broadcast to WebSocket channel layer.
 Uses dnslib's synchronous server with a thread pool for concurrency.
 """
+import os
 import time
 import threading
 import logging
@@ -918,6 +919,9 @@ import ssl
 import struct
 
 DOT_PORT = 853
+DOT_IDLE_TIMEOUT = 60.0      # phones reuse one connection; each new one costs a TLS handshake
+DOT_MAX_CONNECTIONS = 512
+DOT_CERT_CHECK_SECONDS = 3600
 
 
 class DoTServer:
@@ -935,49 +939,41 @@ class DoTServer:
         self._server = None
         self._thread = None
         self._loop = None
+        self._conns = 0
+        self._pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix='dot-slow')
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        peer = writer.get_extra_info('peername')
-        client_ip = peer[0] if peer else '0.0.0.0'
-        # Per-message read timeout — an idle/slow client should not hold the
-        # connection (and its fd) open forever.
-        read_timeout = 10
+        from dns_proxy.server import serve_stream
+        if self._conns >= DOT_MAX_CONNECTIONS:
+            writer.close()
+            return
+        self._conns += 1
         try:
-            while True:
-                # Read 2-byte length prefix
-                length_bytes = await asyncio.wait_for(reader.readexactly(2), timeout=read_timeout)
-                msg_len = struct.unpack('!H', length_bytes)[0]
-                if msg_len == 0:
-                    break
-                raw = await asyncio.wait_for(reader.readexactly(msg_len), timeout=read_timeout)
-
-                # Same fast path as plain DNS; misses go to a worker thread
-                # because the full resolver does blocking upstream I/O.
-                packed, _q, rate_state = self.resolver.fast_resolve(raw, client_ip)
-                if packed is None:
-                    packed = await asyncio.get_running_loop().run_in_executor(
-                        None, self.resolver.slow_resolve, raw, client_ip, rate_state, 'tcp', None)
-                if packed is None:
-                    break
-                # Write 2-byte length prefix + reply
-                writer.write(struct.pack('!H', len(packed)) + packed)
-                await writer.drain()
-        except (asyncio.IncompleteReadError, ConnectionResetError, asyncio.TimeoutError):
-            pass
-        except Exception as exc:
-            logger.debug(f"DoT handler error from {client_ip}: {exc}")
+            await serve_stream(reader, writer, self.resolver, self._pool, DOT_IDLE_TIMEOUT)
         finally:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
+            self._conns -= 1
 
     def _build_ssl_ctx(self) -> ssl.SSLContext:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_alpn_protocols(['dot'])
         ctx.load_cert_chain(certfile=self.certfile, keyfile=self.keyfile)
         return ctx
+
+    async def _reload_renewed_cert(self, ctx: ssl.SSLContext):
+        """Let's Encrypt renews the file in place; new connections must get the new one."""
+        loaded = os.stat(self.certfile).st_mtime
+        while True:
+            await asyncio.sleep(DOT_CERT_CHECK_SECONDS)
+            try:
+                current = os.stat(self.certfile).st_mtime
+                if current != loaded:
+                    self._build_ssl_ctx()   # reject a half-written pair before touching the live one
+                    ctx.load_cert_chain(certfile=self.certfile, keyfile=self.keyfile)
+                    loaded = current
+                    logger.info("DoT: loaded the renewed TLS certificate")
+            except Exception as exc:
+                logger.warning(f"DoT: could not load the renewed certificate: {exc}")
 
     async def _serve(self):
         # Keep a reference to this thread's event loop so stop() — which is
@@ -997,8 +993,12 @@ class DoTServer:
             ssl=ssl_ctx,
         )
         logger.info(f"DoT listener on {self.host}:{DOT_PORT} (TLS)")
-        async with self._server:
-            await self._server.serve_forever()
+        cert_watch = asyncio.create_task(self._reload_renewed_cert(ssl_ctx))
+        try:
+            async with self._server:
+                await self._server.serve_forever()
+        finally:
+            cert_watch.cancel()
 
     def start_thread(self):
         """Start the DoT server in a daemon thread with its own event loop."""
@@ -1019,6 +1019,7 @@ class DoTServer:
         # schedules it correctly regardless of which thread calls stop().
         if self._server and self._loop:
             self._loop.call_soon_threadsafe(self._server.close)
+        self._pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _dot_cert_paths() -> tuple[str | None, str | None]:

@@ -32,6 +32,63 @@ SLOW_PATH_THREADS = 64
 MAX_PENDING_SLOW = 4096      # beyond this, UDP queries are dropped (flood guard)
 TCP_IDLE_TIMEOUT = 10.0
 TCP_MAX_CONNECTIONS = 512
+STREAM_MAX_PENDING = 64       # unanswered queries allowed per TCP/TLS connection
+
+
+async def serve_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                       resolver, pool, idle_timeout: float):
+    """
+    Answer length-prefixed DNS messages (TCP and DNS-over-TLS) until the client
+    goes quiet. Queries run in parallel and replies go out as they are ready
+    (RFC 7766 6.2.1.1), so one slow name can't hold up a phone's other lookups.
+    """
+    peer = writer.get_extra_info('peername')
+    client_ip = peer[0] if peer else '0.0.0.0'
+    loop = asyncio.get_running_loop()
+    slots = asyncio.Semaphore(STREAM_MAX_PENDING)
+    pending = set()
+
+    def send(reply):
+        if not writer.is_closing():
+            writer.write(struct.pack('!H', len(reply)) + reply)
+
+    async def slow(data, rate_state):
+        try:
+            reply = await loop.run_in_executor(pool, resolver.slow_resolve, data, client_ip, rate_state, 'tcp', None)
+            if reply is not None:
+                send(reply)
+        except Exception as exc:
+            logger.debug(f"stream query from {client_ip} failed: {exc}")
+        finally:
+            slots.release()
+
+    try:
+        while True:
+            header = await asyncio.wait_for(reader.readexactly(2), idle_timeout)
+            (length,) = struct.unpack('!H', header)
+            if length == 0:
+                break
+            data = await asyncio.wait_for(reader.readexactly(length), idle_timeout)
+            reply, _q, rate_state = resolver.fast_resolve(data, client_ip)
+            if reply is not None:
+                send(reply)
+            else:
+                await slots.acquire()
+                task = loop.create_task(slow(data, rate_state))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+            await writer.drain()
+    except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
+        pass
+    except Exception as exc:
+        logger.debug(f"stream client {client_ip} error: {exc}")
+    finally:
+        try:
+            if pending:
+                await asyncio.wait(pending, timeout=idle_timeout)
+            writer.close()
+        except Exception:
+            pass
 
 
 class _UDPProtocol(asyncio.DatagramProtocol):
@@ -100,34 +157,10 @@ class FastDNSServer:
             writer.close()
             return
         self._tcp_conns += 1
-        peer = writer.get_extra_info('peername')
-        client_ip = peer[0] if peer else '0.0.0.0'
         try:
-            while True:
-                # RFC 7766: keep the connection open for pipelined queries.
-                hdr = await asyncio.wait_for(reader.readexactly(2), TCP_IDLE_TIMEOUT)
-                (length,) = struct.unpack('!H', hdr)
-                if length == 0:
-                    break
-                data = await asyncio.wait_for(reader.readexactly(length), TCP_IDLE_TIMEOUT)
-                reply, _q, rate_state = self.resolver.fast_resolve(data, client_ip)
-                if reply is None:
-                    reply = await self.loop.run_in_executor(
-                        self.pool, self.resolver.slow_resolve, data, client_ip, rate_state, 'tcp', None)
-                if reply is None:
-                    break
-                writer.write(struct.pack('!H', len(reply)) + reply)
-                await writer.drain()
-        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
-            pass
-        except Exception as exc:
-            logger.debug(f"TCP client {client_ip} error: {exc}")
+            await serve_stream(reader, writer, self.resolver, self.pool, TCP_IDLE_TIMEOUT)
         finally:
             self._tcp_conns -= 1
-            try:
-                writer.close()
-            except Exception:
-                pass
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 

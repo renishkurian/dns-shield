@@ -259,3 +259,57 @@ class TemporaryAllowMatchTests(unittest.TestCase):
         self.assertIsNone(_temp_allow_match(st, '10.0.0.5', 'notproxysite.com'))
         self.assertIsNone(_temp_allow_match(st, '10.0.0.5', 'old.example'))
         self.assertIsNone(_temp_allow_match(st, '10.0.0.6', 'proxysite.com'))
+
+
+class StreamTests(unittest.TestCase):
+    """One TCP/TLS connection carrying several queries at once."""
+
+    class Resolver:
+        def fast_resolve(self, data, client_ip):
+            return (data, None, None) if b'cached' in data else (None, None, None)
+
+        def slow_resolve(self, data, *args):
+            time.sleep(0.4 if b'slow' in data else 0.01)
+            return data
+
+    def ask(self, *messages):
+        import asyncio
+        from concurrent.futures import ThreadPoolExecutor
+        from dns_proxy.server import serve_stream
+
+        async def run():
+            pool = ThreadPoolExecutor(8)
+            server = await asyncio.start_server(
+                lambda r, w: serve_stream(r, w, self.Resolver(), pool, 1), '127.0.0.1', 0)
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            writer.write(b''.join(struct.pack('!H', len(m)) + m for m in messages))
+            writer.write_eof()   # pending replies must still arrive
+            out = []
+            for _ in messages:
+                (n,) = struct.unpack('!H', await reader.readexactly(2))
+                out.append(await reader.readexactly(n))
+            writer.close()
+            server.close()
+            pool.shutdown()
+            return out
+        return asyncio.run(run())
+
+    def test_slow_name_does_not_block_others(self):
+        self.assertEqual(self.ask(b'slow', b'quick', b'cached')[-1], b'slow')
+
+    def test_queries_run_in_parallel(self):
+        start = time.monotonic()
+        self.assertEqual(len(self.ask(*[b'slow%d' % i for i in range(6)])), 6)
+        self.assertLess(time.monotonic() - start, 1.2)
+
+
+class LocalNameTests(unittest.TestCase):
+    def test_local_name_never_leaks_public_https_records(self):
+        from dns_proxy.local_dns import LocalDnsStore
+        store = LocalDnsStore.__new__(LocalDnsStore)
+        store._lock = threading.RLock()
+        store.a_records, store.cname_records = {'nas.example': {'ip': '192.168.0.9', 'ttl': 60}}, {}
+        self.assertEqual(str(store.resolve(_q('nas.example'))[0].rr[0].rdata), '192.168.0.9')
+        for qtype in ('AAAA', 'HTTPS'):
+            self.assertEqual(store.resolve(_q('nas.example', qtype))[0].rr, [])
+        self.assertIsNone(store.resolve(_q('nas.example', 'MX')))
