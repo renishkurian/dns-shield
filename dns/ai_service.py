@@ -14,6 +14,8 @@ _claude_cooldown_lock = threading.Lock()
 _MAX_RATE_LIMIT_WAIT = 300
 # When Claude returns a generic "try again later" with no reset time.
 _DEFAULT_RATE_LIMIT_COOLDOWN = 90
+# Seconds to wait for the fallback provider. nginx cuts requests off at 300.
+FALLBACK_TIMEOUT = 150
 
 
 def _account_cooldown_key(account: dict) -> str:
@@ -52,6 +54,31 @@ def get_ai_config():
     api_key = SystemSetting.objects.filter(key='ai_api_key').values_list('value', flat=True).first()
     model = SystemSetting.objects.filter(key='ai_model').values_list('value', flat=True).first()
     return enabled, provider, api_key, model
+
+
+def get_ai_fallback_config() -> dict | None:
+    """OpenAI-compatible gateway (e.g. OmniRoute) used when the main provider fails.
+
+    Returns None unless it is switched on and has a URL, key and model.
+    """
+    rows = dict(
+        SystemSetting.objects.filter(key__startswith='ai_fallback_').values_list('key', 'value')
+    )
+    if rows.get('ai_fallback_enabled') != 'true':
+        return None
+    config = {
+        'base_url': (rows.get('ai_fallback_base_url') or '').strip().rstrip('/'),
+        'api_key': (rows.get('ai_fallback_api_key') or '').strip(),
+        'model': (rows.get('ai_fallback_model') or '').strip(),
+    }
+    return config if all(config.values()) else None
+
+
+def hide_fallback_key(settings: dict) -> dict:
+    """Replace the fallback key with a has-key flag before settings reach a browser."""
+    settings = dict(settings)
+    settings['ai_fallback_has_key'] = 'true' if settings.pop('ai_fallback_api_key', '') else 'false'
+    return settings
 
 
 def get_claude_browser_accounts() -> list:
@@ -111,7 +138,8 @@ def _rate_limit_wait_seconds(resets_at) -> float:
     return float(_DEFAULT_RATE_LIMIT_COOLDOWN)
 
 
-def _ask_via_claude_browser(system_prompt: str, user_prompt: str, model: str, feature: str):
+def _ask_via_claude_browser(system_prompt: str, user_prompt: str, model: str, feature: str,
+                            fail_fast: bool = False):
     """
     Call Claude.ai via browser wrapper (MarketMind-style).
 
@@ -124,6 +152,8 @@ def _ask_via_claude_browser(system_prompt: str, user_prompt: str, model: str, fe
     - Auth / bad org → next account immediately
     - Rate limit after deep retries → mark cooldown, try next account (skip if still cooling)
     - Empty reply / other errors → next account
+
+    fail_fast skips every rate-limit wait; used when a fallback provider can answer instead.
 
     Returns (response_text, tokens_in, tokens_out, used_model_label).
     """
@@ -155,7 +185,7 @@ def _ask_via_claude_browser(system_prompt: str, user_prompt: str, model: str, fe
     now = time.time()
     cooling = [(a, _get_account_cooldown(a)) for a in accounts if _get_account_cooldown(a) > now]
     ready_count = len(accounts) - len(cooling)
-    if ready_count == 0 and cooling:
+    if ready_count == 0 and cooling and not fail_fast:
         cooling.sort(key=lambda x: x[1])
         earliest, until = cooling[0]
         wait = min(until - now + 2, _MAX_RATE_LIMIT_WAIT)
@@ -189,7 +219,7 @@ def _ask_via_claude_browser(system_prompt: str, user_prompt: str, model: str, fe
                 title=f'DNS Shield ({feature})',
                 model=used_model,
                 system_prompt='',
-                max_retries=3,
+                max_retries=1 if fail_fast else 3,
             )
             report_progress(f'Waiting for Claude reply ({name})…')
             response_text, tokens_in, tokens_out = ask_claude(
@@ -199,7 +229,7 @@ def _ask_via_claude_browser(system_prompt: str, user_prompt: str, model: str, fe
                 conv_id=conv_id,
                 model=used_model,
                 minimal_tools=True,
-                max_retries=5,
+                max_retries=1 if fail_fast else 5,
             )
             response_text = (response_text or '').strip()
             if not response_text:
@@ -284,130 +314,170 @@ def _log_usage(
         print(f'AI Logging failed: {log_err}')
 
 
-def ask_ai(system_prompt: str, user_prompt: str, user=None, feature='unknown', query='') -> str:
-    """Send a prompt to the configured AI provider. Returns string response or throws ValueError."""
-    enabled, provider, api_key, model = get_ai_config()
-    used_model = ''
+def _call_provider(provider, api_key, model, system_prompt, user_prompt, feature, fail_fast=False):
+    """Call the main provider. Returns (response_text, tokens_in, tokens_out, used_model)."""
+    if provider != 'claude_browser' and not api_key:
+        raise ValueError('AI Integration is not configured or is disabled.')
+
     tokens_in = 0
     tokens_out = 0
-    response_text = ''
+
+    if provider == 'openai':
+        import openai
+        used_model = model or 'gpt-4o-mini'
+        client = openai.OpenAI(api_key=api_key)
+        response = client.chat.completions.create(
+            model=used_model,
+            messages=[
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': user_prompt},
+            ],
+        )
+        response_text = response.choices[0].message.content or ''
+        usage = getattr(response, 'usage', None)
+        if usage:
+            tokens_in = getattr(usage, 'prompt_tokens', 0) or 0
+            tokens_out = getattr(usage, 'completion_tokens', 0) or 0
+
+    elif provider == 'openrouter':
+        import openai
+        used_model = model or 'openai/gpt-4o-mini'
+        client = openai.OpenAI(
+            api_key=api_key,
+            base_url='https://openrouter.ai/api/v1',
+            default_headers={
+                'HTTP-Referer': 'https://dns-shield.local',
+                'X-Title': 'DNS Shield',
+            },
+        )
+        response = client.chat.completions.create(
+            model=used_model,
+            messages=[
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': user_prompt},
+            ],
+        )
+        response_text = response.choices[0].message.content or ''
+        usage = getattr(response, 'usage', None)
+        if usage:
+            tokens_in = getattr(usage, 'prompt_tokens', 0) or 0
+            tokens_out = getattr(usage, 'completion_tokens', 0) or 0
+
+    elif provider == 'anthropic':
+        import anthropic
+        used_model = model or 'claude-3-haiku-20240307'
+        client = anthropic.Anthropic(api_key=api_key)
+        response = client.messages.create(
+            model=used_model,
+            max_tokens=1024,
+            system=system_prompt,
+            messages=[{'role': 'user', 'content': user_prompt}],
+        )
+        response_text = response.content[0].text if response.content else ''
+        usage = getattr(response, 'usage', None)
+        if usage:
+            tokens_in = getattr(usage, 'input_tokens', 0) or 0
+            tokens_out = getattr(usage, 'output_tokens', 0) or 0
+
+    elif provider == 'gemini':
+        import google.generativeai as genai
+        used_model = model or 'gemini-1.5-flash'
+        genai.configure(api_key=api_key)
+        gmodel = genai.GenerativeModel(
+            used_model,
+            system_instruction=system_prompt,
+        )
+        response = gmodel.generate_content(user_prompt)
+        response_text = response.text or ''
+        try:
+            meta = getattr(response, 'usage_metadata', None)
+            if meta:
+                tokens_in = getattr(meta, 'prompt_token_count', 0) or 0
+                tokens_out = getattr(meta, 'candidates_token_count', 0) or 0
+        except Exception:
+            pass
+
+    elif provider == 'claude_browser':
+        response_text, tokens_in, tokens_out, used_model = _ask_via_claude_browser(
+            system_prompt, user_prompt, model or 'claude-sonnet-5', feature, fail_fast=fail_fast,
+        )
+
+    else:
+        raise ValueError(f'Unsupported AI Provider: {provider}')
+
+    return response_text, tokens_in, tokens_out, used_model
+
+
+def _call_fallback(config, system_prompt, user_prompt):
+    """Call the OpenAI-compatible fallback. Same return shape as _call_provider."""
+    import openai
+    client = openai.OpenAI(
+        api_key=config['api_key'],
+        base_url=config['base_url'],
+        timeout=FALLBACK_TIMEOUT,
+        max_retries=0,
+    )
+    response = client.chat.completions.create(
+        model=config['model'],
+        messages=[
+            {'role': 'system', 'content': system_prompt},
+            {'role': 'user', 'content': user_prompt},
+        ],
+    )
+    text = (response.choices[0].message.content or '') if response.choices else ''
+    if not text.strip():
+        raise ValueError('Fallback AI returned an empty response.')
+    usage = getattr(response, 'usage', None)
+    return (
+        text,
+        getattr(usage, 'prompt_tokens', 0) or 0,
+        getattr(usage, 'completion_tokens', 0) or 0,
+        config['model'],
+    )
+
+
+def ask_ai(system_prompt: str, user_prompt: str, user=None, feature='unknown', query='') -> str:
+    """
+    Send a prompt to the configured AI provider, then to the fallback if that fails.
+    Every attempt gets its own usage-log row. Returns string response or throws.
+    """
+    enabled, provider, api_key, model = get_ai_config()
+
+    def log(text='', **kwargs):
+        _log_usage(user, feature, query, system_prompt, user_prompt, text, **kwargs)
 
     if not enabled or not provider:
         err = 'AI Integration is not configured or is disabled.'
-        _log_usage(
-            user, feature, query, system_prompt, user_prompt, '',
-            provider=provider or '', model='', status='error', error_message=err,
-        )
+        log(provider=provider or '', status='error', error_message=err)
         raise ValueError(err)
 
-    if provider != 'claude_browser' and not api_key:
-        err = 'AI Integration is not configured or is disabled.'
-        _log_usage(
-            user, feature, query, system_prompt, user_prompt, '',
-            provider=provider, model='', status='error', error_message=err,
-        )
-        raise ValueError(err)
-
+    fallback = get_ai_fallback_config()
     try:
-        if provider == 'openai':
-            import openai
-            used_model = model or 'gpt-4o-mini'
-            client = openai.OpenAI(api_key=api_key)
-            response = client.chat.completions.create(
-                model=used_model,
-                messages=[
-                    {'role': 'system', 'content': system_prompt},
-                    {'role': 'user', 'content': user_prompt},
-                ],
-            )
-            response_text = response.choices[0].message.content or ''
-            usage = getattr(response, 'usage', None)
-            if usage:
-                tokens_in = getattr(usage, 'prompt_tokens', 0) or 0
-                tokens_out = getattr(usage, 'completion_tokens', 0) or 0
-
-        elif provider == 'openrouter':
-            import openai
-            used_model = model or 'openai/gpt-4o-mini'
-            client = openai.OpenAI(
-                api_key=api_key,
-                base_url='https://openrouter.ai/api/v1',
-                default_headers={
-                    'HTTP-Referer': 'https://dns-shield.local',
-                    'X-Title': 'DNS Shield',
-                },
-            )
-            response = client.chat.completions.create(
-                model=used_model,
-                messages=[
-                    {'role': 'system', 'content': system_prompt},
-                    {'role': 'user', 'content': user_prompt},
-                ],
-            )
-            response_text = response.choices[0].message.content or ''
-            usage = getattr(response, 'usage', None)
-            if usage:
-                tokens_in = getattr(usage, 'prompt_tokens', 0) or 0
-                tokens_out = getattr(usage, 'completion_tokens', 0) or 0
-
-        elif provider == 'anthropic':
-            import anthropic
-            used_model = model or 'claude-3-haiku-20240307'
-            client = anthropic.Anthropic(api_key=api_key)
-            response = client.messages.create(
-                model=used_model,
-                max_tokens=1024,
-                system=system_prompt,
-                messages=[{'role': 'user', 'content': user_prompt}],
-            )
-            response_text = response.content[0].text if response.content else ''
-            usage = getattr(response, 'usage', None)
-            if usage:
-                tokens_in = getattr(usage, 'input_tokens', 0) or 0
-                tokens_out = getattr(usage, 'output_tokens', 0) or 0
-
-        elif provider == 'gemini':
-            import google.generativeai as genai
-            used_model = model or 'gemini-1.5-flash'
-            genai.configure(api_key=api_key)
-            gmodel = genai.GenerativeModel(
-                used_model,
-                system_instruction=system_prompt,
-            )
-            response = gmodel.generate_content(user_prompt)
-            response_text = response.text or ''
-            try:
-                meta = getattr(response, 'usage_metadata', None)
-                if meta:
-                    tokens_in = getattr(meta, 'prompt_token_count', 0) or 0
-                    tokens_out = getattr(meta, 'candidates_token_count', 0) or 0
-            except Exception:
-                pass
-
-        elif provider == 'claude_browser':
-            response_text, tokens_in, tokens_out, used_model = _ask_via_claude_browser(
-                system_prompt, user_prompt, model or 'claude-sonnet-5', feature,
-            )
-
-        else:
-            raise ValueError(f'Unsupported AI Provider: {provider}')
-
-        _log_usage(
-            user, feature, query, system_prompt, user_prompt, response_text,
-            provider=provider, model=used_model,
-            tokens_input=tokens_in, tokens_output=tokens_out,
-            status='ok',
+        text, tokens_in, tokens_out, used_model = _call_provider(
+            provider, api_key, model, system_prompt, user_prompt, feature,
+            fail_fast=fallback is not None,
         )
-        return response_text
-
+        if fallback and not (text or '').strip():
+            raise ValueError('AI provider returned an empty response.')
+        log(text, provider=provider, model=used_model,
+            tokens_input=tokens_in, tokens_output=tokens_out)
+        return text
     except Exception as e:
-        _log_usage(
-            user, feature, query, system_prompt, user_prompt, response_text,
-            provider=provider or '', model=used_model or (model or ''),
-            tokens_input=tokens_in, tokens_output=tokens_out,
-            status='error', error_message=str(e),
-        )
-        raise
+        log(provider=provider, model=model or '', status='error', error_message=str(e))
+        if not fallback:
+            raise
+        primary_error = e
+
+    from dns.ai_progress import report_progress
+    report_progress('Main AI provider failed — using the fallback…')
+    try:
+        text, tokens_in, tokens_out, used_model = _call_fallback(fallback, system_prompt, user_prompt)
+    except Exception as e:
+        log(provider='fallback', model=fallback['model'], status='error', error_message=str(e))
+        raise ValueError(f'{primary_error}\nFallback AI also failed: {e}') from e
+    log(text, provider='fallback', model=used_model,
+        tokens_input=tokens_in, tokens_output=tokens_out)
+    return text
 
 
 def generate_app_domains(app_name: str, user=None) -> list:

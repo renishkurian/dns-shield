@@ -1119,8 +1119,9 @@ class SettingsView(APIView):
         return [IsAdminRole()]
 
     def get(self, request):
+        from dns.ai_service import hide_fallback_key
         settings = {s.key: s.value for s in SystemSetting.objects.all()}
-        return Response(settings)
+        return Response(hide_fallback_key(settings))
 
     def patch(self, request):
         for key, value in request.data.items():

@@ -41,6 +41,11 @@ export default function AI({ user: currentUser }) {
   const [provider, setProvider] = useState('openai')
   const [apiKey, setApiKey] = useState('')
   const [model, setModel] = useState('')
+  const [fbEnabled, setFbEnabled] = useState(false)
+  const [fbUrl, setFbUrl] = useState('')
+  const [fbKey, setFbKey] = useState('')
+  const [fbHasKey, setFbHasKey] = useState(false)
+  const [fbModel, setFbModel] = useState('')
   const [autoEnabled, setAutoEnabled] = useState(false)
   const [autoQuarantine, setAutoQuarantine] = useState(true)
   const [autoInterval, setAutoInterval] = useState('24')
@@ -75,6 +80,10 @@ export default function AI({ user: currentUser }) {
         setProvider(data.ai_provider || 'openai')
         setApiKey(data.ai_api_key || '')
         setModel(data.ai_model || '')
+        setFbEnabled(data.ai_fallback_enabled === 'true')
+        setFbUrl(data.ai_fallback_base_url || '')
+        setFbHasKey(data.ai_fallback_has_key === 'true')
+        setFbModel(data.ai_fallback_model || '')
         setAutoEnabled(data.ai_auto_enabled === 'true')
         // Default on when unset (matches backend / existing installs)
         setAutoQuarantine(data.ai_auto_quarantine_enabled !== 'false')
@@ -97,6 +106,11 @@ export default function AI({ user: currentUser }) {
           ai_provider: provider,
           ai_api_key: apiKey,
           ai_model: model || meta.modelHint,
+          ai_fallback_enabled: fbEnabled ? 'true' : 'false',
+          ai_fallback_base_url: fbUrl.trim(),
+          ai_fallback_model: fbModel.trim(),
+          // The server never sends the key back, so only send it when it was retyped
+          ...(fbKey.trim() ? { ai_fallback_api_key: fbKey.trim() } : {}),
           ai_auto_enabled: autoEnabled ? 'true' : 'false',
           ai_auto_quarantine_enabled: autoQuarantine ? 'true' : 'false',
           ai_auto_interval_hours: autoInterval,
@@ -105,6 +119,10 @@ export default function AI({ user: currentUser }) {
       if (!res.ok) {
         setErr('Failed to save settings.')
       } else {
+        if (fbKey.trim()) {
+          setFbHasKey(true)
+          setFbKey('')
+        }
         setMsg('Settings saved successfully.')
       }
     } finally {
@@ -334,6 +352,43 @@ export default function AI({ user: currentUser }) {
                 {provider === 'anthropic' && 'Default: claude-3-haiku-20240307'}
                 {provider === 'gemini' && 'Default: gemini-1.5-flash'}
               </p>
+            </div>
+
+            <div className="p-4 bg-slate-900/50 border border-slate-700/50 rounded-xl space-y-4">
+              <label className="flex items-start gap-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-1"
+                  checked={fbEnabled}
+                  onChange={e => setFbEnabled(e.target.checked)}
+                />
+                <span>
+                  <span className="block text-sm font-semibold text-white">Use a fallback AI</span>
+                  <span className="block text-xs text-slate-400 mt-0.5">
+                    When the provider above fails, send the same request to an OpenAI-compatible server such as OmniRoute.
+                  </span>
+                </span>
+              </label>
+              {fbEnabled && (
+                <>
+                  <div>
+                    <label className="label" htmlFor="fb-url">Base URL</label>
+                    <input id="fb-url" className="input w-full" placeholder="http://127.0.0.1:20128/v1"
+                      value={fbUrl} onChange={e => setFbUrl(e.target.value)} />
+                  </div>
+                  <div>
+                    <label className="label" htmlFor="fb-key">API Key</label>
+                    <input id="fb-key" type="password" autoComplete="new-password" className="input w-full"
+                      placeholder={fbHasKey ? 'Leave blank to keep current key' : 'sk-...'}
+                      value={fbKey} onChange={e => setFbKey(e.target.value)} />
+                  </div>
+                  <div>
+                    <label className="label" htmlFor="fb-model">Model</label>
+                    <input id="fb-model" className="input w-full md:w-1/2" placeholder="auto/fast"
+                      value={fbModel} onChange={e => setFbModel(e.target.value)} />
+                  </div>
+                </>
+              )}
             </div>
           </div>
 

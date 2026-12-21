@@ -35,6 +35,10 @@ Configure under **Settings → AI Integrations** (`/settings/ai`). AI is optiona
 
 API keys (when used) are stored in the local SQLite `SystemSetting` table. Usage is logged under **AI Usage Logs**.
 
+### Fallback AI
+
+Turn on **Use a fallback AI** to retry failed requests on an OpenAI-compatible server such as OmniRoute. Set its base URL (including `/v1`), API key and model. While it is on, a rate-limited Claude account is skipped straight away instead of waited for. Both attempts appear in **AI Usage Logs**; the second has the provider `fallback`.
+
 ### Claude Browser accounts
 
 When the provider is **Claude Browser Wrapper**:
