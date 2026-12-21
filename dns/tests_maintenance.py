@@ -2,6 +2,7 @@
 Run: python manage.py test dns.tests_maintenance"""
 import asyncio
 import json
+import os
 import tempfile
 from datetime import timedelta
 from pathlib import Path
@@ -134,3 +135,16 @@ class WebTests(TestCase):
         self.assertEqual(self.client.post('/__blockpage__', json.dumps({}), content_type='application/json',
                                           headers={'X-Blocked-Host': 'ads.example'}).status_code, 204)
         self.assertEqual(post({'token': 'forged'}).status_code, 400)
+
+
+class SideFileTests(TestCase):
+    def test_side_files_copy_the_database_permissions(self):
+        from config.db_tuning import _fix_side_file_perms
+        with tempfile.TemporaryDirectory() as folder:
+            db = os.path.join(folder, 'db.sqlite3')
+            for path, mode in ((db, 0o660), (db + '-wal', 0o666), (db + '-shm', 0o600)):
+                Path(path).touch()
+                os.chmod(path, mode)
+            _fix_side_file_perms(db)
+            for suffix in ('-wal', '-shm'):
+                self.assertEqual(os.stat(db + suffix).st_mode & 0o777, 0o660)

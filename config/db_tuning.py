@@ -10,8 +10,8 @@ Applied to every new DB connection via Django's `connection_created` signal:
 * Larger page cache, in-memory temp tables and memory-mapped reads.
 
 The proxy runs as root and the web UI as www-data, so the -wal/-shm side
-files are made world-writable (like the DB itself) or the other process
-would get "attempt to write a readonly database".
+files get the database file's own group and permissions. Without that, the other
+process would get "attempt to write a readonly database".
 """
 import logging
 import os
@@ -30,12 +30,21 @@ PRAGMAS = (
 
 
 def _fix_side_file_perms(db_path: str):
+    try:
+        db = os.stat(db_path)
+    except OSError:
+        return
+    mode = db.st_mode & 0o666
     for suffix in ('-wal', '-shm'):
         path = f'{db_path}{suffix}'
         try:
             st = os.stat(path)
-            if st.st_mode & 0o666 != 0o666 and (os.geteuid() == 0 or st.st_uid == os.geteuid()):
-                os.chmod(path, 0o666)
+            if os.geteuid() not in (0, st.st_uid):
+                continue
+            if st.st_gid != db.st_gid:
+                os.chown(path, -1, db.st_gid)
+            if st.st_mode & 0o777 != mode:
+                os.chmod(path, mode)
         except OSError:
             pass
 
