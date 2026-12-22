@@ -458,10 +458,23 @@ def _call_fallback(config, model, system_prompt, user_prompt, timeout):
     )
 
 
-def ask_ai(system_prompt: str, user_prompt: str, user=None, feature='unknown', query='') -> str:
+def parse_json(text, kind=dict):
+    """Read the JSON object (kind=dict) or array (kind=list) in an AI reply, ignoring any text around it."""
+    start = (text or '').find('{' if kind is dict else '[')
+    if start < 0:
+        raise ValueError('AI reply has no JSON.')
+    try:
+        return json.JSONDecoder(strict=False).raw_decode(text[start:])[0]
+    except ValueError as e:
+        raise ValueError(f'AI reply is not valid JSON: {e}') from e
+
+
+def ask_ai(system_prompt: str, user_prompt: str, user=None, feature='unknown', query='', json_kind=None):
     """
     Send a prompt to the configured AI provider, then to the fallback if that fails.
     Every attempt gets its own usage-log row. Returns string response or throws.
+    With json_kind (dict or list) it returns the parsed JSON instead, and a reply
+    that can't be parsed counts as a failure, so the next model is tried.
     """
     enabled, provider, api_key, model = get_ai_config()
 
@@ -481,9 +494,10 @@ def ask_ai(system_prompt: str, user_prompt: str, user=None, feature='unknown', q
         )
         if fallback and not (text or '').strip():
             raise ValueError('AI provider returned an empty response.')
+        result = parse_json(text, json_kind) if json_kind else text
         log(text, provider=provider, model=used_model,
             tokens_input=tokens_in, tokens_output=tokens_out)
-        return text
+        return result
     except Exception as e:
         log(provider=provider, model=model or '', status='error', error_message=str(e))
         if not fallback:
@@ -504,13 +518,14 @@ def ask_ai(system_prompt: str, user_prompt: str, user=None, feature='unknown', q
                 fallback, name, system_prompt, user_prompt,
                 timeout=left if last else min(left, FALLBACK_MODEL_TIMEOUT),
             )
+            result = parse_json(text, json_kind) if json_kind else text
         except Exception as e:
             log(provider='fallback', model=name, status='error', error_message=str(e))
             errors.append(f'{name}: {e}')
             continue
         log(text, provider='fallback', model=used_model,
             tokens_input=tokens_in, tokens_output=tokens_out)
-        return text
+        return result
     raise ValueError(f'{primary_error}\nFallback AI also failed: ' + '; '.join(errors)) from primary_error
 
 
@@ -525,15 +540,7 @@ def generate_app_domains(app_name: str, user=None) -> list:
     )
     user_prompt = f'Application: {app_name}'
 
-    response_text = ask_ai(system_prompt, user_prompt, user=user, feature='app_generator', query=app_name)
-    try:
-        clean_text = response_text.replace('```json', '').replace('```', '').strip()
-        domains = json.loads(clean_text)
-        if isinstance(domains, list):
-            return domains
-        return []
-    except Exception as e:
-        raise ValueError(f'AI returned malformed data: {response_text}') from e
+    return ask_ai(system_prompt, user_prompt, user=user, feature='app_generator', query=app_name, json_kind=list)
 
 
 def upsert_claude_account(payload: dict, account_id: str | None = None) -> dict:

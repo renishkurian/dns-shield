@@ -15,6 +15,7 @@ class FakeGateway(BaseHTTPRequestHandler):
     status = 200
     content = 'from fallback'
     broken_models = ()
+    replies = {}
     seen = []
 
     def do_POST(self):
@@ -23,7 +24,8 @@ class FakeGateway(BaseHTTPRequestHandler):
         out = json.dumps({
             'id': 'x', 'object': 'chat.completion', 'created': 0, 'model': body['model'],
             'choices': [{'index': 0, 'finish_reason': 'stop',
-                         'message': {'role': 'assistant', 'content': self.content}}],
+                         'message': {'role': 'assistant',
+                                     'content': self.replies.get(body['model'], self.content)}}],
             'usage': {'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5},
         }).encode()
         self.send_response(401 if body['model'] in self.broken_models else self.status)
@@ -39,7 +41,7 @@ class FakeGateway(BaseHTTPRequestHandler):
 class FallbackTests(TestCase):
     def setUp(self):
         FakeGateway.status, FakeGateway.content, FakeGateway.seen = 200, 'from fallback', []
-        FakeGateway.broken_models = ()
+        FakeGateway.broken_models, FakeGateway.replies = (), {}
         server = HTTPServer(('127.0.0.1', 0), FakeGateway)
         threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -69,6 +71,17 @@ class FallbackTests(TestCase):
         self.assertEqual(ai_service.ask_ai('s', 'u'), 'from fallback')
         self.assertEqual([s[2] for s in FakeGateway.seen], ['banned', 'auto/best-free'])
         self.assertEqual(self.rows(), [('claude_browser', 'error'), ('fallback', 'error'), ('fallback', 'ok')])
+
+    def test_unreadable_json_moves_on(self):
+        self.configure(ai_fallback_model='bad, good')
+        FakeGateway.replies = {'bad': '{"insight":"x","label":"a",":"b"}', 'good': 'Sure:\n```json\n{"insight": "ok"}\n```'}
+        with mock.patch.object(ai_service, '_ask_via_claude_browser', return_value=('no json here', 1, 1, 'm')):
+            self.assertEqual(ai_service.ask_ai('s', 'u', json_kind=dict), {'insight': 'ok'})
+        self.assertEqual(self.rows(), [('claude_browser', 'error'), ('fallback', 'error'), ('fallback', 'ok')])
+
+    def test_app_domains_are_read_from_the_fallback(self):
+        FakeGateway.content = '```json\n["a.test", "b.test"]\n```'
+        self.assertEqual(ai_service.generate_app_domains('App'), ['a.test', 'b.test'])
 
     def test_working_primary_skips_fallback(self):
         with mock.patch.object(ai_service, '_ask_via_claude_browser', return_value=('hi', 1, 1, 'm')) as ask:

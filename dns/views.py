@@ -457,12 +457,10 @@ class StatsAIThreatInsightView(APIView):
         user_prompt = f"Unique domains blocked recently ({len(domains)}): {', '.join(domains)}"
 
         try:
-            res_text = ask_ai(
+            data = ask_ai(
                 system_prompt, user_prompt,
-                feature='threat_insight', query=f'{len(domains)} domains',
+                feature='threat_insight', query=f'{len(domains)} domains', json_kind=dict,
             )
-            clean_text = res_text.replace('```json', '').replace('```', '').strip()
-            data = json.loads(clean_text)
             saved = 0
             for item in data.get('domain_scores') or []:
                 if not isinstance(item, dict) or not item.get('domain'):
@@ -1259,7 +1257,7 @@ class AIExplainView(APIView):
             get_domain_trust, upsert_domain_trust, parse_label_from_text,
             normalize_domain,
         )
-        from dns.ai_service import ask_ai
+        from dns.ai_service import ask_ai, parse_json
 
         domain = normalize_domain(domain)
         existing = get_domain_trust(domain)
@@ -1286,8 +1284,7 @@ class AIExplainView(APIView):
             trust_score = None
             label = 'unknown'
             try:
-                clean = raw.replace('```json', '').replace('```', '').strip()
-                data = json.loads(clean)
+                data = parse_json(raw)
                 explanation = data.get('explanation') or raw
                 trust_score = data.get('trust_score')
                 label = data.get('label') or 'unknown'
@@ -1723,22 +1720,18 @@ class AIReportView(APIView):
             f'Classify these {len(domains)} unique DNS domains from a home network query log:\n'
             + '\n'.join(lines)
         )
-        raw = ask_ai(
+        data = ask_ai(
             system_prompt,
             user_prompt,
             user=user,
             feature='ai_report',
             query=f'{len(domains)} domains',
+            json_kind=dict,
         )
-        clean = (raw or '').replace('```json', '').replace('```', '').strip()
-        data = json.loads(clean)
-        items = data.get('items') if isinstance(data, dict) else None
+        items = data.get('items')
         if not isinstance(items, list):
             raise ValueError('AI response missing items array')
-        summary = ''
-        if isinstance(data, dict):
-            summary = (data.get('summary') or '').strip()
-        return items, summary
+        return items, (data.get('summary') or '').strip()
 
 
 class AIReportCacheListView(APIView):
