@@ -340,6 +340,30 @@ class PresenceTests(unittest.TestCase):
         out = self.p.masked(self.p.active(), _anonymized_ip_cached)
         self.assertEqual([(d['ip'], d['private_dns']) for d in out], [('10.0.0.0', True)])
 
+    def test_private_dns_connection_is_answered_and_counted(self):
+        import asyncio
+        from dns_proxy.proxy import DoTServer
+        dot = DoTServer(StreamTests.Resolver(), '127.0.0.1', '', '')
+
+        async def run():
+            server = await asyncio.start_server(dot._handle, '127.0.0.1', 0)
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            writer.write(struct.pack('!H', 6) + b'cached')
+            reply = await asyncio.wait_for(reader.readexactly(8), 5)
+            during = dict(self.p._tls_open)
+            writer.close()
+            for _ in range(50):
+                if not self.p._tls_open:
+                    break
+                await asyncio.sleep(0.02)
+            server.close()
+            return reply, during
+        reply, during = asyncio.run(run())
+        self.assertEqual(reply[2:], b'cached')
+        self.assertEqual(during, {'127.0.0.1': 1})
+        self.assertEqual(self.p._tls_open, {})
+        self.assertGreater(self.p._seen['127.0.0.1'][1], 0)
+
     def test_stream_marks_the_client(self):
         StreamTests().ask(b'cached')
         self.assertIn('127.0.0.1', self.p._seen)

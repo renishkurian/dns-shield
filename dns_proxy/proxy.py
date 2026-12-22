@@ -16,7 +16,7 @@ from functools import lru_cache
 import dnslib
 from dnslib.server import BaseResolver
 
-from dns_proxy import cache, dns_logger, forwarder, hit_counters, runtime_stats, wire
+from dns_proxy import cache, dns_logger, forwarder, hit_counters, presence, runtime_stats, wire
 from dns_proxy.local_dns import get_local_dns
 from dns_proxy.log_exclusions import is_domain_log_excluded
 
