@@ -136,3 +136,31 @@ def classify(domains, user=None, feature='ai_report') -> tuple[list[dict], str]:
         )
         items.append(item)
     return items, str(data.get('summary') or '').strip()
+
+
+UNIDENTIFIED = 'none'  # filter value for names without a category
+
+
+def _logged_domains() -> list[str]:
+    """Every distinct name in the query log. Jumps through the domain index, not over all rows."""
+    from django.db import connection
+    from dns.models import QueryLog
+
+    table = connection.ops.quote_name(QueryLog._meta.db_table)
+    with connection.cursor() as cur:
+        cur.execute(
+            f'WITH RECURSIVE names(n) AS (SELECT MIN(domain) FROM {table} UNION ALL '
+            f'SELECT (SELECT MIN(domain) FROM {table} WHERE domain > names.n) '
+            'FROM names WHERE names.n IS NOT NULL) SELECT n FROM names WHERE n IS NOT NULL'
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def filter_by_category(qs, category: str):
+    """Limit QueryLog rows to one category, matching what the Category column shows."""
+    logged = _logged_domains()
+    known = lookup(logged)
+    wanted = None if category == UNIDENTIFIED else category
+    return qs.filter(domain__in=[
+        d for d in logged if (known.get(d, {}).get('category') or None) == wanted
+    ])

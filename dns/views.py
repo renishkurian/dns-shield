@@ -538,6 +538,10 @@ class QueryLogListView(APIView):
             qs = qs.filter(timestamp__gte=from_dt)
         if to_dt:
             qs = qs.filter(timestamp__lte=to_dt)
+        category = (request.query_params.get('category') or '').strip().lower()
+        if category:
+            from dns.domain_category import filter_by_category
+            qs = filter_by_category(qs, category)
 
         try:
             page = max(int(request.query_params.get('page', 1)), 1)

@@ -22,13 +22,19 @@ const CATEGORY_STYLES = {
   other: 'bg-slate-700/40 text-slate-400 border-slate-600/40',
 }
 
-const LABELS = { adult: 'Porn' }
+const LABELS = { adult: 'Porn', cdn: 'CDN', iot: 'IoT' }
+
+export const categoryLabel = (name) => LABELS[name] || name.charAt(0).toUpperCase() + name.slice(1)
+
+// 'Other' stays last, the rest is alphabetical by label.
+export const CATEGORY_OPTIONS = Object.keys(CATEGORY_STYLES)
+  .sort((a, b) => (a === 'other') - (b === 'other') || categoryLabel(a).localeCompare(categoryLabel(b)))
 
 export default function CategoryBadge({ name }) {
   const cls = CATEGORY_STYLES[name] || CATEGORY_STYLES.other
   return (
     <span className={`inline-flex px-2 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wider ${cls}`}>
-      {LABELS[name] || name}
+      {categoryLabel(name || 'other')}
     </span>
   )
 }

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import PropTypes from 'prop-types'
-import CategoryBadge from '../components/CategoryBadge'
+import CategoryBadge, { CATEGORY_OPTIONS, categoryLabel } from '../components/CategoryBadge'
 import Layout from '../components/Layout'
 import { useAlert } from '../components/Toast'
 import useLiveDevices from '../hooks/useLiveDevices'
@@ -371,12 +371,14 @@ export default function QueryLog({ user, initialQueries = [] }) {
   const initialDomain = getQueryParam('domain')
   const initialStatus = getQueryParam('status')
   const initialModule = getQueryParam('module')
+  const initialCategory = getQueryParam('category')
   const [entries, setEntries] = useState(initialQueries)
   const [paused, setPaused] = useState(false)
   const [selectedEntry, setSelectedEntry] = useState(null)
   const [filters, setFilters] = useState({
     status: initialStatus,
     module: initialModule,
+    category: initialCategory,
     client: initialClient,
     device: initialDevice,
     domain: initialDomain,
@@ -396,6 +398,8 @@ export default function QueryLog({ user, initialQueries = [] }) {
   const pausedRef = useRef(false)
   const filtersRef = useRef(filters)
   const pageRef = useRef(1)
+  const siteInfoRef = useRef(siteInfo)
+  const siteRequests = useRef({})  // domain → lookup in progress
 
   const quickBlock = async (domain) => {
     setActing({ domain, type: 'block' })
@@ -501,11 +505,13 @@ export default function QueryLog({ user, initialQueries = [] }) {
   useEffect(() => { pausedRef.current = paused }, [paused])
   useEffect(() => { filtersRef.current = filters }, [filters])
   useEffect(() => { pageRef.current = page }, [page])
+  useEffect(() => { siteInfoRef.current = siteInfo }, [siteInfo])
 
   const loadPage = async (nextPage = 1, nextFilters = filters) => {
     const params = new URLSearchParams()
     if (nextFilters.status) params.set('status', nextFilters.status)
     if (nextFilters.module) params.set('module', nextFilters.module)
+    if (nextFilters.category) params.set('category', nextFilters.category)
     if (nextFilters.client) params.set('client', nextFilters.client)
     if (nextFilters.device) params.set('device', nextFilters.device)
     if (nextFilters.domain) params.set('domain', nextFilters.domain)
@@ -547,14 +553,43 @@ export default function QueryLog({ user, initialQueries = [] }) {
   useEffect(() => {
     loadPage(1, filters)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filters.status, filters.module, filters.client, filters.device, filters.domain])
+  }, [filters.status, filters.module, filters.category, filters.client, filters.device, filters.domain])
+
+  // Saved categories for these names, or null if the lookup failed. Never calls AI.
+  const fetchSites = async (domains) => {
+    try {
+      const res = await fetch('/api/queries/categories', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
+        body: JSON.stringify({ domains }),
+      })
+      if (!res.ok) return null
+      const { items } = await res.json()
+      setSiteInfo(prev => ({ ...Object.fromEntries(domains.map(d => [d, null])), ...prev, ...items }))
+      return items
+    } catch (e) {
+      console.error(e)
+      return null
+    }
+  }
+
+  const liveRowInCategory = async (domain, category) => {
+    let info = siteInfoRef.current[domain]
+    if (info === undefined) {
+      siteRequests.current[domain] ||= fetchSites([domain]).finally(() => { delete siteRequests.current[domain] })
+      const items = await siteRequests.current[domain]
+      if (!items) return false
+      info = items[domain]
+    }
+    return (info?.category || 'none') === category
+  }
 
   useEffect(() => {
     const connect = () => {
       const protocol = location.protocol === 'https:' ? 'wss' : 'ws'
       const ws = new WebSocket(`${protocol}://${location.host}/ws/queries`)
       wsRef.current = ws
-      ws.onmessage = (event) => {
+      ws.onmessage = async (event) => {
         if (pausedRef.current) return
         if (pageRef.current !== 1) return
         const data = JSON.parse(event.data)
@@ -579,6 +614,11 @@ export default function QueryLog({ user, initialQueries = [] }) {
         if (f.client && !data.client_ip?.includes(f.client)) return
         if (f.device && data.client_ip !== f.device) return
         if (f.domain && !data.domain?.includes(f.domain)) return
+        if (f.category) {
+          if (!(await liveRowInCategory(data.domain, f.category))) return
+          // The view may have changed while the category was looked up.
+          if (pausedRef.current || pageRef.current !== 1 || filtersRef.current !== f) return
+        }
         setEntries(prev => [data, ...prev].slice(0, pageSize))
         setTotal(t => t + 1)
       }
@@ -592,20 +632,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
   useEffect(() => {
     const missing = [...new Set(entries.map(e => e.domain))].filter(d => d && !(d in siteInfo))
     if (!missing.length) return undefined
-    const t = setTimeout(async () => {
-      try {
-        const res = await fetch('/api/queries/categories', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
-          body: JSON.stringify({ domains: missing }),
-        })
-        if (!res.ok) return
-        const { items } = await res.json()
-        setSiteInfo(prev => ({ ...Object.fromEntries(missing.map(d => [d, null])), ...prev, ...items }))
-      } catch (e) {
-        console.error(e)
-      }
-    }, 300)
+    const t = setTimeout(() => fetchSites(missing), 300)
     return () => clearTimeout(t)
   }, [entries, siteInfo])
 
@@ -626,6 +653,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
       const data = await res.json().catch(() => ({}))
       if (res.ok) {
         setSiteInfo(prev => ({ ...prev, ...data.items }))
+        if (filtersRef.current.category) loadPage(pageRef.current, filtersRef.current)
         addToast(
           `Identified ${data.identified} website${data.identified === 1 ? '' : 's'}.${data.remaining ? ` ${data.remaining} left, click again to continue.` : ''}`,
           'success',
@@ -743,6 +771,16 @@ export default function QueryLog({ user, initialQueries = [] }) {
             {Object.entries(STATUS_LABELS).map(([v, { label }]) => (
               <option key={v} value={v}>{label}</option>
             ))}
+          </select>
+          <select
+            className="input w-36 text-xs py-1.5"
+            aria-label="Filter by website category"
+            value={filters.category}
+            onChange={e => setFilters(f => ({ ...f, category: e.target.value }))}
+          >
+            <option value="">All categories</option>
+            {CATEGORY_OPTIONS.map(c => <option key={c} value={c}>{categoryLabel(c)}</option>)}
+            <option value="none">Not identified</option>
           </select>
           <button className="btn-ghost text-xs" disabled={loading} onClick={applySearch}>
             <Search size={14} /> {loading ? 'Searching…' : 'Search'}
@@ -928,7 +966,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
                   ? 'Loading…'
                   : paused
                     ? 'Feed paused. Resume to see new queries.'
-                    : filters.status || filters.client || filters.device || filters.domain
+                    : filters.status || filters.category || filters.client || filters.device || filters.domain
                       ? 'No queries match these filters.'
                       : 'Waiting for DNS queries…'}
               </div>
@@ -941,7 +979,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
                 <>
                   <span className="text-white font-medium">{total.toLocaleString()}</span> total
                   {total > 0 && <> · page <span className="text-white font-medium">{page}</span> of {totalPages}</>}
-                  {(filters.domain || filters.client || filters.device || filters.status) && (
+                  {(filters.domain || filters.client || filters.device || filters.status || filters.category) && (
                     <span className="text-brand-400"> · filtered</span>
                   )}
                 </>

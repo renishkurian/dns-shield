@@ -58,6 +58,26 @@ class DomainCategoryTests(TestCase):
             self.assertEqual(self.post(IDENTIFY, ['tv.com']).status_code, 503)
             self.assertEqual(self.post(IDENTIFY, ['tv.com']).status_code, 503)
 
+    def test_query_log_filter(self):
+        for domain, category in (('shop.com', 'shopping'), ('help.shop.com', 'tech'), ('bbc.com', 'news')):
+            DomainCategory.objects.create(domain=domain, category=category)
+        DomainTrust.objects.create(domain='scored.com', trust_score=80)
+        for domain in ('shop.com', 'www.shop.com', 'www.shop.com', 'help.shop.com', 'new.com', 'scored.com'):
+            QueryLog.objects.create(domain=domain, client_ip='10.0.0.5', status='allowed')
+
+        def got(query):
+            data = self.client.get(f'/api/queries?{query}').json()
+            self.assertEqual(data['count'], len(data['results']))
+            return sorted(r['domain'] for r in data['results'])
+        self.assertEqual(got('category=shopping'), ['shop.com', 'www.shop.com', 'www.shop.com'])
+        self.assertEqual(got('category=tech'), ['help.shop.com'])
+        self.assertEqual(got('category=news'), [])
+        self.assertEqual(got('category=none'), ['new.com', 'scored.com'])
+        self.assertEqual(got('category=shopping&domain=www'), ['www.shop.com', 'www.shop.com'])
+        self.assertEqual(len(got('')), 6)
+        QueryLog.objects.all().delete()
+        self.assertEqual(got('category=none'), [])
+
     def test_access(self):
         self.client.force_login(get_user_model().objects.create_user('viewer', password='x'))
         self.assertEqual(self.post('/api/queries/categories', ['tv.com']).json(), {'items': {}})
