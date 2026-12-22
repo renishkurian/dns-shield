@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import PropTypes from 'prop-types'
 import Layout from '../components/Layout'
+import LiveDevices from '../components/LiveDevices'
 import { Plus, Wifi, ExternalLink, Ban, ShieldOff, Shield } from 'lucide-react'
 import { useAlert } from '../components/Toast'
 
@@ -34,6 +35,11 @@ export default function Clients({ user, clients: initial = [] }) {
       setShowAdd(false)
       setForm({ ip: '', name: '', group: '', comment: '' })
     }
+  }
+
+  const nameDevice = ip => {
+    setForm({ ip, name: '', group: '', comment: '' })
+    setShowAdd(true)
   }
 
   const patchClient = async (client, body, confirmMsg) => {
@@ -115,6 +121,8 @@ export default function Clients({ user, clients: initial = [] }) {
           </button>
         )}
       </div>
+
+      <LiveDevices onName={isAdmin ? nameDevice : undefined} />
 
       {showAdd && (
         <div className="card mb-4 animate-fade-in">

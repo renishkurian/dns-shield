@@ -2855,6 +2855,33 @@ class SystemDbMaintenanceView(APIView):
         return Response({'ok': True, 'message': 'Database optimisation started.'})
 
 
+class LiveClientsView(APIView):
+    """Devices that used DNS Shield in the last few minutes, with their names."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from dns_proxy import presence, runtime_stats
+        data = runtime_stats.read()
+        if data is None or 'clients' not in data:
+            return Response({'available': False, 'devices': []})
+        live = data['clients']
+        known = {c.ip: c for c in Client.objects.filter(ip__in=[d['ip'] for d in live])}
+        devices = []
+        for d in live:
+            c = known.get(d['ip'])
+            devices.append({
+                **d,
+                'client_id': c.id if c else None,
+                'name': (c.nickname or c.name or c.hostname) if c else '',
+                'device_type': c.device_type if c else '',
+            })
+        return Response({
+            'available': True,
+            'window_seconds': presence.ACTIVE_WINDOW,
+            'devices': devices,
+        })
+
+
 class SystemProxyStatsView(APIView):
     """Live DNS engine metrics published by the proxy process."""
     def get(self, request):

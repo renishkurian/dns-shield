@@ -947,11 +947,15 @@ class DoTServer:
         if self._conns >= DOT_MAX_CONNECTIONS:
             writer.close()
             return
+        peer = writer.get_extra_info('peername')
+        client_ip = peer[0] if peer else '0.0.0.0'
         self._conns += 1
+        presence.tls_opened(client_ip)
         try:
-            await serve_stream(reader, writer, self.resolver, self._pool, DOT_IDLE_TIMEOUT)
+            await serve_stream(reader, writer, self.resolver, self._pool, DOT_IDLE_TIMEOUT, secure=True)
         finally:
             self._conns -= 1
+            presence.tls_closed(client_ip)
 
     def _build_ssl_ctx(self) -> ssl.SSLContext:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

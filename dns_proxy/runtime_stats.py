@@ -46,7 +46,7 @@ def _rss_mb() -> float | None:
 
 
 def snapshot(matcher=None) -> dict:
-    from dns_proxy import cache, dns_logger, forwarder, proxy
+    from dns_proxy import cache, dns_logger, forwarder, presence, proxy
 
     now_mono = time.monotonic()
     _qps_samples.append((now_mono, _queries_total))
@@ -55,6 +55,10 @@ def snapshot(matcher=None) -> dict:
         (t0, q0), (t1, q1) = _qps_samples[0], _qps_samples[-1]
         if t1 > t0:
             qps = round((q1 - q0) / (t1 - t0), 2)
+
+    clients = presence.active()
+    if getattr(matcher, 'anonymize_client_ip_enabled', False):
+        clients = presence.masked(clients, proxy._anonymized_ip_cached)
 
     data = {
         'published_at': time.time(),
@@ -72,6 +76,7 @@ def snapshot(matcher=None) -> dict:
         'live_feed_queue_depth': proxy._broadcast_queue.qsize(),
         'live_feed': dict(proxy.broadcast_stats),
         'server': proxy.get_server().stats() if proxy.get_server() else {},
+        'clients': clients,
         'event_loop': 'uvloop' if _has_uvloop() else 'asyncio',
     }
     if matcher is not None:

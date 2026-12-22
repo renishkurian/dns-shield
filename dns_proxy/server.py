@@ -21,6 +21,8 @@ import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+from dns_proxy import presence
+
 logger = logging.getLogger('dns_proxy')
 
 try:
@@ -36,7 +38,7 @@ STREAM_MAX_PENDING = 64       # unanswered queries allowed per TCP/TLS connectio
 
 
 async def serve_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                       resolver, pool, idle_timeout: float):
+                       resolver, pool, idle_timeout: float, secure: bool = False):
     """
     Answer length-prefixed DNS messages (TCP and DNS-over-TLS) until the client
     goes quiet. Queries run in parallel and replies go out as they are ready
@@ -69,6 +71,7 @@ async def serve_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
             if length == 0:
                 break
             data = await asyncio.wait_for(reader.readexactly(length), idle_timeout)
+            presence.mark(client_ip, secure)
             reply, _q, rate_state = resolver.fast_resolve(data, client_ip)
             if reply is not None:
                 send(reply)
@@ -102,6 +105,7 @@ class _UDPProtocol(asyncio.DatagramProtocol):
     def datagram_received(self, data, addr):
         srv = self.server
         client_ip = addr[0]
+        presence.mark(client_ip)
         try:
             reply, q, rate_state = srv.resolver.fast_resolve(data, client_ip)
         except Exception as exc:

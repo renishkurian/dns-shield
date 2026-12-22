@@ -63,8 +63,9 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS('DNS proxy running. Press Ctrl+C to stop.'))
         last_token = _current_reload_token()
 
-        from dns_proxy import runtime_stats, hit_counters
+        from dns_proxy import runtime_stats, hit_counters, presence
         last_publish = 0.0
+        last_seen_saved = time.monotonic()
 
         while not stop.is_set():
             stop.wait(1)
@@ -72,6 +73,9 @@ class Command(BaseCommand):
             if now - last_publish >= runtime_stats.PUBLISH_INTERVAL:
                 runtime_stats.publish(matcher)
                 last_publish = now
+            if now - last_seen_saved >= presence.SAVE_INTERVAL:
+                presence.save_last_seen()
+                last_seen_saved = now
             token = _current_reload_token()
             if token is not None and token != last_token:
                 self.stdout.write('Rules changed — reloading matcher…')

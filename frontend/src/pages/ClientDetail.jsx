@@ -268,10 +268,10 @@ export default function ClientDetail({ user, total, blocked, top_domains = [], v
               </div>
               <div className="flex flex-col items-end gap-2 shrink-0">
                 <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                  client.last_seen ? 'bg-green-500/10 text-green-500 border border-green-500/20' : 'bg-slate-500/10 text-slate-500 border border-slate-500/20'
+                  client.is_active ? 'bg-green-500/10 text-green-500 border border-green-500/20' : 'bg-slate-500/10 text-slate-500 border border-slate-500/20'
                 }`}>
-                  <div className={`w-1.5 h-1.5 rounded-full ${client.last_seen ? 'bg-green-500 animate-pulse' : 'bg-slate-500'}`} />
-                  {client.last_seen ? 'Online' : 'Offline'}
+                  <div className={`w-1.5 h-1.5 rounded-full ${client.is_active ? 'bg-green-500 animate-pulse' : 'bg-slate-500'}`} />
+                  {client.is_active ? 'Online' : 'Offline'}
                 </span>
                 {quarantined && (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-red-500/10 text-red-400 border border-red-500/20">

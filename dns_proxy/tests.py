@@ -303,6 +303,48 @@ class StreamTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 1.2)
 
 
+class PresenceTests(unittest.TestCase):
+    def setUp(self):
+        from dns_proxy import presence
+        self.p = presence
+        presence._seen.clear()
+        presence._tls_open.clear()
+
+    def test_latest_transport_and_window(self):
+        self.p.mark('10.0.0.1')
+        self.p.mark('10.0.0.2', secure=True)
+        self.p.mark('127.0.0.1')
+        self.assertEqual({d['ip']: d['private_dns'] for d in self.p.active()},
+                         {'10.0.0.1': False, '10.0.0.2': True})
+        self.assertEqual(self.p.active(time.time() + self.p.ACTIVE_WINDOW + 5), [])
+        self.assertEqual(self.p._seen, {})
+
+    def test_open_connections(self):
+        for _ in range(2):
+            self.p.tls_opened('10.0.0.1')
+        self.p.mark('10.0.0.1')
+        self.p.tls_closed('10.0.0.1')
+        self.assertEqual(self.p.active()[0]['connections'], 1)
+        self.p.tls_closed('10.0.0.1')
+        self.assertEqual(self.p._tls_open, {})
+
+    def test_spoofed_sources_are_bounded(self):
+        for i in range(self.p.MAX_TRACKED + 50):
+            self.p.mark(f'10.{i >> 8}.{i & 255}.1')
+        self.assertEqual(len(self.p._seen), self.p.MAX_TRACKED)
+
+    def test_anonymized_devices_merge(self):
+        from dns_proxy.proxy import _anonymized_ip_cached
+        self.p.mark('10.0.0.1')
+        self.p.mark('10.0.0.2', secure=True)
+        out = self.p.masked(self.p.active(), _anonymized_ip_cached)
+        self.assertEqual([(d['ip'], d['private_dns']) for d in out], [('10.0.0.0', True)])
+
+    def test_stream_marks_the_client(self):
+        StreamTests().ask(b'cached')
+        self.assertIn('127.0.0.1', self.p._seen)
+
+
 class LocalNameTests(unittest.TestCase):
     def test_local_name_never_leaks_public_https_records(self):
         from dns_proxy.local_dns import LocalDnsStore
