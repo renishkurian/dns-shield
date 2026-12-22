@@ -388,9 +388,12 @@ export default function AI({ user: currentUser }) {
                       value={fbKey} onChange={e => setFbKey(e.target.value)} />
                   </div>
                   <div>
-                    <label className="label" htmlFor="fb-model">Model</label>
-                    <input id="fb-model" className="input w-full md:w-1/2" placeholder="auto/fast"
+                    <label className="label" htmlFor="fb-model">Models</label>
+                    <input id="fb-model" className="input w-full md:w-1/2" placeholder="my-combo, auto/best-free"
                       value={fbModel} onChange={e => setFbModel(e.target.value)} />
+                    <p className="text-[10px] text-slate-500 mt-2">
+                      Separate several with commas. They are tried in order until one answers.
+                    </p>
                   </div>
                 </>
               )}

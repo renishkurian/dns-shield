@@ -352,11 +352,23 @@ class StatsUpstreamServersView(APIView):
         return Response(formatted)
 
 
+class StatsDeskView(APIView):
+    """State of each DNS Shield module for the dashboard's command desk."""
+    permission_classes = [IsAuthenticated]
+
+    @_cached_stats(ttl=5)
+    def get(self, request):
+        from dns.desk import modules
+        return Response({'modules': modules()})
+
+
 class StatsAIThreatInsightView(APIView):
     """Dashboard AI threat summary. Cached + single-flight to avoid duplicate Claude calls."""
 
     CACHE_TTL = 600  # 10 minutes
     LOCK_TTL = 180   # hold while a call is in progress
+    ERROR_TEXT = 'The AI did not answer. See AI Usage Logs for the reason.'
+    ERROR_TTL = 120  # don't call a failing AI again on every dashboard visit
 
     def get(self, request):
         import hashlib
@@ -399,6 +411,8 @@ class StatsAIThreatInsightView(APIView):
                 cached = dict(cached)
                 cached['cached'] = True
                 return Response(cached)
+            if cache.get(f'{cache_key}:error'):
+                return Response({'error': self.ERROR_TEXT}, status=503)
 
         # Single-flight: if another request is already calling the AI for this set, wait for it
         if not force:
@@ -469,9 +483,11 @@ class StatsAIThreatInsightView(APIView):
             data['trust_scores_saved'] = saved
             data['cached'] = False
             cache.set(cache_key, data, timeout=self.CACHE_TTL)
+            cache.delete(f'{cache_key}:error')
             return Response(data)
-        except Exception as e:
-            return Response({'error': str(e)}, status=500)
+        except Exception:
+            cache.set(f'{cache_key}:error', True, timeout=self.ERROR_TTL)
+            return Response({'error': self.ERROR_TEXT}, status=503)
         finally:
             cache.delete(lock_key)
 
@@ -484,6 +500,7 @@ class QueryLogListView(APIView):
         status_filter = request.query_params.get('status')
         module_filter = request.query_params.get('module')
         client = request.query_params.get('client')
+        device = (request.query_params.get('device') or '').strip()
         domain = request.query_params.get('domain')
         from_dt = request.query_params.get('from')
         to_dt = request.query_params.get('to')
@@ -512,6 +529,8 @@ class QueryLogListView(APIView):
 
         if client:
             qs = qs.filter(client_ip__icontains=client)
+        if device:
+            qs = qs.filter(client_ip=device)
         if domain:
             qs = qs.filter(domain__icontains=domain)
         if from_dt:

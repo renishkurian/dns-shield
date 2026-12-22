@@ -14,8 +14,10 @@ _claude_cooldown_lock = threading.Lock()
 _MAX_RATE_LIMIT_WAIT = 300
 # When Claude returns a generic "try again later" with no reset time.
 _DEFAULT_RATE_LIMIT_COOLDOWN = 90
-# Seconds to wait for the fallback provider. nginx cuts requests off at 300.
+# Seconds to wait for the fallback provider, all models together. nginx cuts requests off at 300.
 FALLBACK_TIMEOUT = 150
+# Seconds one fallback model may take while there are still others to try.
+FALLBACK_MODEL_TIMEOUT = 60
 
 
 def _account_cooldown_key(account: dict) -> str:
@@ -60,6 +62,7 @@ def get_ai_fallback_config() -> dict | None:
     """OpenAI-compatible gateway (e.g. OmniRoute) used when the main provider fails.
 
     Returns None unless it is switched on and has a URL, key and model.
+    The model setting may list several, separated by commas; they are tried in order.
     """
     rows = dict(
         SystemSetting.objects.filter(key__startswith='ai_fallback_').values_list('key', 'value')
@@ -69,7 +72,7 @@ def get_ai_fallback_config() -> dict | None:
     config = {
         'base_url': (rows.get('ai_fallback_base_url') or '').strip().rstrip('/'),
         'api_key': (rows.get('ai_fallback_api_key') or '').strip(),
-        'model': (rows.get('ai_fallback_model') or '').strip(),
+        'models': [m.strip() for m in (rows.get('ai_fallback_model') or '').split(',') if m.strip()],
     }
     return config if all(config.values()) else None
 
@@ -427,17 +430,17 @@ def _call_provider(provider, api_key, model, system_prompt, user_prompt, feature
     return response_text, tokens_in, tokens_out, used_model
 
 
-def _call_fallback(config, system_prompt, user_prompt):
-    """Call the OpenAI-compatible fallback. Same return shape as _call_provider."""
+def _call_fallback(config, model, system_prompt, user_prompt, timeout):
+    """Ask one model on the OpenAI-compatible fallback. Same return shape as _call_provider."""
     import openai
     client = openai.OpenAI(
         api_key=config['api_key'],
         base_url=config['base_url'],
-        timeout=FALLBACK_TIMEOUT,
+        timeout=timeout,
         max_retries=0,
     )
     response = client.chat.completions.create(
-        model=config['model'],
+        model=model,
         messages=[
             {'role': 'system', 'content': system_prompt},
             {'role': 'user', 'content': user_prompt},
@@ -451,7 +454,7 @@ def _call_fallback(config, system_prompt, user_prompt):
         text,
         getattr(usage, 'prompt_tokens', 0) or 0,
         getattr(usage, 'completion_tokens', 0) or 0,
-        config['model'],
+        model,
     )
 
 
@@ -489,14 +492,26 @@ def ask_ai(system_prompt: str, user_prompt: str, user=None, feature='unknown', q
 
     from dns.ai_progress import report_progress
     report_progress('Main AI provider failed — using the fallback…')
-    try:
-        text, tokens_in, tokens_out, used_model = _call_fallback(fallback, system_prompt, user_prompt)
-    except Exception as e:
-        log(provider='fallback', model=fallback['model'], status='error', error_message=str(e))
-        raise ValueError(f'{primary_error}\nFallback AI also failed: {e}') from e
-    log(text, provider='fallback', model=used_model,
-        tokens_input=tokens_in, tokens_output=tokens_out)
-    return text
+    deadline = time.monotonic() + FALLBACK_TIMEOUT
+    errors = []
+    for i, name in enumerate(fallback['models']):
+        left = deadline - time.monotonic()
+        if left < 1:
+            break
+        last = i == len(fallback['models']) - 1
+        try:
+            text, tokens_in, tokens_out, used_model = _call_fallback(
+                fallback, name, system_prompt, user_prompt,
+                timeout=left if last else min(left, FALLBACK_MODEL_TIMEOUT),
+            )
+        except Exception as e:
+            log(provider='fallback', model=name, status='error', error_message=str(e))
+            errors.append(f'{name}: {e}')
+            continue
+        log(text, provider='fallback', model=used_model,
+            tokens_input=tokens_in, tokens_output=tokens_out)
+        return text
+    raise ValueError(f'{primary_error}\nFallback AI also failed: ' + '; '.join(errors)) from primary_error
 
 
 def generate_app_domains(app_name: str, user=None) -> list:

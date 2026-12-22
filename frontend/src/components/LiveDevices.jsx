@@ -1,9 +1,8 @@
-import React, { useEffect, useState } from 'react'
+import React from 'react'
 import PropTypes from 'prop-types'
 import { Link } from '@inertiajs/react'
 import { Lock, Wifi } from 'lucide-react'
-
-const REFRESH_MS = 10000
+import useLiveDevices from '../hooks/useLiveDevices'
 
 function ago(epochSeconds) {
   const s = Math.max(0, Math.round(Date.now() / 1000 - epochSeconds))
@@ -13,31 +12,7 @@ function ago(epochSeconds) {
 }
 
 export default function LiveDevices({ onName, limit }) {
-  const [live, setLive] = useState(null)
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    let stopped = false
-    const load = async () => {
-      if (document.hidden) return
-      try {
-        const res = await fetch('/api/clients/live')
-        if (!res.ok) throw new Error(res.status)
-        const data = await res.json()
-        if (!stopped) { setLive(data); setFailed(false) }
-      } catch {
-        if (!stopped) setFailed(true)
-      }
-    }
-    load()
-    const timer = setInterval(load, REFRESH_MS)
-    document.addEventListener('visibilitychange', load)
-    return () => {
-      stopped = true
-      clearInterval(timer)
-      document.removeEventListener('visibilitychange', load)
-    }
-  }, [])
+  const { live, failed } = useLiveDevices()
 
   const devices = live?.devices || []
   const shown = limit ? devices.slice(0, limit) : devices

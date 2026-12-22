@@ -6,29 +6,14 @@ import NotificationCentre from './NotificationCentre'
 import ConnectionStatusBadge from './ConnectionStatusBadge'
 import { Search, Bell } from 'lucide-react'
 import { ToastProvider, useToast } from './Toast'
+import { applyTheme, savedThemeId } from '../themes'
 
 export default function Layout({ children, user, currentPath, title }) {
   const [isSearchOpen, setIsSearchOpen] = useState(false)
   const [isNotifOpen, setIsNotifOpen] = useState(false)
 
   useEffect(() => {
-    // Theme Reload Logic
-    const saved = localStorage.getItem('theme-id') || 'blue'
-    const themes = {
-      blue:   ['#f0f9ff','#e0f2fe','#bae6fd','#7dd3fc','#38bdf8','#0ea5e9','#0284c7','#0369a1','#075985','#0c4a6e','#082f49'],
-      green:  ['#f0fdf4','#dcfce7','#bbf7d0','#86efac','#4ade80','#10b981','#059669','#047857','#065f46','#064e3b','#022c22'],
-      purple: ['#f5f3ff','#ede9fe','#ddd6fe','#c4b5fd','#a78bfa','#8b5cf6','#7c3aed','#6d28d9','#5b21b6','#4c1d95','#2e1065'],
-      rose:   ['#fff1f2','#ffe4e6','#fecdd3','#fda4af','#fb7185','#f43f5e','#e11d48','#be123c','#9f1239','#881337','#4c0519'],
-      amber:  ['#fffbeb','#fef3c7','#fde68a','#fcd34d','#fbbf24','#f59e0b','#d97706','#b45309','#92400e','#78350f','#451a03'],
-    }
-    const colors = themes[saved]
-    if (colors) {
-      const root = document.documentElement
-      const weights = [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950]
-      weights.forEach((w, i) => {
-        root.style.setProperty(`--brand-${w}`, colors[i])
-      })
-    }
+    applyTheme(savedThemeId())
 
     const handleKeyDown = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'k') {

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import PropTypes from 'prop-types'
 import Layout from '../components/Layout'
 import { useAlert } from '../components/Toast'
+import useLiveDevices from '../hooks/useLiveDevices'
 import {
   Play, Pause, Download, Shield, Activity, 
   CheckCircle, Search, Trash, 
@@ -334,6 +335,7 @@ RowContextMenu.propTypes = {
 export default function QueryLog({ user, initialQueries = [] }) {
   const { alert, confirm } = useAlert()
   const initialClient = getQueryParam('client')
+  const initialDevice = getQueryParam('device')
   const initialDomain = getQueryParam('domain')
   const initialStatus = getQueryParam('status')
   const initialModule = getQueryParam('module')
@@ -344,6 +346,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
     status: initialStatus,
     module: initialModule,
     client: initialClient,
+    device: initialDevice,
     domain: initialDomain,
   })
   const [draft, setDraft] = useState({ client: initialClient, domain: initialDomain })
@@ -354,6 +357,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
   const [total, setTotal] = useState(initialQueries.length)
   const [totalPages, setTotalPages] = useState(1)
   const [contextMenu, setContextMenu] = useState(null)
+  const { live, failed: liveFailed } = useLiveDevices()
   const wsRef = useRef(null)
   const pausedRef = useRef(false)
   const filtersRef = useRef(filters)
@@ -435,7 +439,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
         break
       case 'filter_client':
         setDraft(d => ({ ...d, client: clientIp || '' }))
-        setFilters(f => ({ ...f, client: clientIp || '' }))
+        setFilters(f => ({ ...f, client: clientIp || '', device: '' }))
         break
       case 'analytics':
         window.location.href = `/domains/detail?domain=${encodeURIComponent(domain)}`
@@ -466,6 +470,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
     if (nextFilters.status) params.set('status', nextFilters.status)
     if (nextFilters.module) params.set('module', nextFilters.module)
     if (nextFilters.client) params.set('client', nextFilters.client)
+    if (nextFilters.device) params.set('device', nextFilters.device)
     if (nextFilters.domain) params.set('domain', nextFilters.domain)
     params.set('page', String(nextPage))
     params.set('page_size', String(pageSize))
@@ -505,7 +510,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
   useEffect(() => {
     loadPage(1, filters)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filters.status, filters.module, filters.client, filters.domain])
+  }, [filters.status, filters.module, filters.client, filters.device, filters.domain])
 
   useEffect(() => {
     const connect = () => {
@@ -535,6 +540,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
           if (f.module === 'rate_limit' && !rb.includes('Rate Limit') && !mr.includes('Rate Limit')) return
         }
         if (f.client && !data.client_ip?.includes(f.client)) return
+        if (f.device && data.client_ip !== f.device) return
         if (f.domain && !data.domain?.includes(f.domain)) return
         setEntries(prev => [data, ...prev].slice(0, pageSize))
         setTotal(t => t + 1)
@@ -574,6 +580,20 @@ export default function QueryLog({ user, initialQueries = [] }) {
     }
   }
 
+  // A device and typed Client IP text would fight each other, so using one clears the other.
+  const pickDevice = (ip) => {
+    setDraft(d => ({ ...d, client: '' }))
+    setFilters(f => ({ ...f, device: ip, client: '' }))
+  }
+  const typeClient = (client) => {
+    setDraft(d => ({ ...d, client }))
+    setFilters(f => (f.device ? { ...f, device: '' } : f))
+  }
+
+  const liveUnavailable = liveFailed || (live && !live.available)
+  const devices = (!liveUnavailable && live?.devices) || []
+  const deviceMissing = filters.device && !devices.some(d => d.ip === filters.device)
+
   return (
     <Layout user={user} currentPath="/queries" title="Query Log">
       <div className="flex flex-wrap items-center gap-2 mb-4">
@@ -590,9 +610,22 @@ export default function QueryLog({ user, initialQueries = [] }) {
             className="input w-28 text-xs py-1.5"
             placeholder="Client IP…"
             value={draft.client}
-            onChange={e => setDraft(d => ({ ...d, client: e.target.value }))}
+            onChange={e => typeClient(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && applySearch()}
           />
+          <select
+            className="input w-48 text-xs py-1.5"
+            aria-label="Filter by connected device"
+            title="Devices that looked something up in the last few minutes"
+            value={filters.device}
+            onChange={e => pickDevice(e.target.value)}
+          >
+            <option value="">{liveUnavailable ? 'Connected devices unavailable' : `Connected devices (${devices.length})`}</option>
+            {deviceMissing && <option value={filters.device}>{filters.device} (not active now)</option>}
+            {devices.map(d => (
+              <option key={d.ip} value={d.ip}>{d.name && d.name !== d.ip ? `${d.name} (${d.ip})` : d.ip}</option>
+            ))}
+          </select>
           <select
             className="input w-36 text-xs py-1.5"
             value={filters.status}
@@ -761,7 +794,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
                   ? 'Loading…'
                   : paused
                     ? 'Feed paused. Resume to see new queries.'
-                    : filters.status || filters.client || filters.domain
+                    : filters.status || filters.client || filters.device || filters.domain
                       ? 'No queries match these filters.'
                       : 'Waiting for DNS queries…'}
               </div>
@@ -774,7 +807,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
                 <>
                   <span className="text-white font-medium">{total.toLocaleString()}</span> total
                   {total > 0 && <> · page <span className="text-white font-medium">{page}</span> of {totalPages}</>}
-                  {(filters.domain || filters.client || filters.status) && (
+                  {(filters.domain || filters.client || filters.device || filters.status) && (
                     <span className="text-brand-400"> · filtered</span>
                   )}
                 </>

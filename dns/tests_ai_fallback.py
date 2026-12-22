@@ -14,6 +14,7 @@ class FakeGateway(BaseHTTPRequestHandler):
     """Minimal OpenAI-compatible /v1/chat/completions."""
     status = 200
     content = 'from fallback'
+    broken_models = ()
     seen = []
 
     def do_POST(self):
@@ -25,7 +26,7 @@ class FakeGateway(BaseHTTPRequestHandler):
                          'message': {'role': 'assistant', 'content': self.content}}],
             'usage': {'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5},
         }).encode()
-        self.send_response(self.status)
+        self.send_response(401 if body['model'] in self.broken_models else self.status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(out)))
         self.end_headers()
@@ -38,6 +39,7 @@ class FakeGateway(BaseHTTPRequestHandler):
 class FallbackTests(TestCase):
     def setUp(self):
         FakeGateway.status, FakeGateway.content, FakeGateway.seen = 200, 'from fallback', []
+        FakeGateway.broken_models = ()
         server = HTTPServer(('127.0.0.1', 0), FakeGateway)
         threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -60,6 +62,13 @@ class FallbackTests(TestCase):
         self.assertEqual(ai_service.ask_ai('s', 'u'), 'from fallback')
         self.assertEqual(FakeGateway.seen, [('/v1/chat/completions', 'Bearer test-key', 'free chat')])
         self.assertEqual(self.rows(), [('claude_browser', 'error'), ('fallback', 'ok')])
+
+    def test_next_fallback_model_is_tried(self):
+        self.configure(ai_fallback_model='banned, auto/best-free,')
+        FakeGateway.broken_models = ('banned',)
+        self.assertEqual(ai_service.ask_ai('s', 'u'), 'from fallback')
+        self.assertEqual([s[2] for s in FakeGateway.seen], ['banned', 'auto/best-free'])
+        self.assertEqual(self.rows(), [('claude_browser', 'error'), ('fallback', 'error'), ('fallback', 'ok')])
 
     def test_working_primary_skips_fallback(self):
         with mock.patch.object(ai_service, '_ask_via_claude_browser', return_value=('hi', 1, 1, 'm')) as ask:

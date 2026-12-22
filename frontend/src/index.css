@@ -7,17 +7,17 @@
 @layer base {
   :root {
     color-scheme: dark;
-    --brand-50: 240 249 255;
-    --brand-100: 224 242 254;
-    --brand-200: 186 230 253;
-    --brand-300: 125 211 252;
-    --brand-400: 56 189 248;
-    --brand-500: 14 165 233;
-    --brand-600: 2 132 199;
-    --brand-700: 3 105 161;
-    --brand-800: 7 89 133;
-    --brand-900: 12 74 110;
-    --brand-950: 8 47 73;
+    --brand-50: 255 247 237;
+    --brand-100: 255 237 213;
+    --brand-200: 254 215 170;
+    --brand-300: 253 186 116;
+    --brand-400: 251 146 60;
+    --brand-500: 249 115 22;
+    --brand-600: 234 88 12;
+    --brand-700: 194 65 12;
+    --brand-800: 154 52 18;
+    --brand-900: 124 45 18;
+    --brand-950: 67 20 7;
   }
   
   * {
@@ -46,7 +46,7 @@
 
 @layer components {
   .card {
-    @apply bg-surface-50 border border-slate-700/50 rounded-xl p-6 shadow-lg;
+    @apply bg-surface-50 border border-slate-700/50 rounded-2xl p-6 shadow-lg;
   }
 
   .btn {
@@ -131,6 +131,26 @@
 }
 
 @layer utilities {
+  .desk-glow {
+    box-shadow: 0 0 22px rgb(var(--brand-500) / 0.3);
+  }
+  .desk-sweep {
+    animation: desk-sweep 9s linear infinite;
+  }
+  @keyframes desk-sweep {
+    to { transform: rotate(360deg); }
+  }
+  .desk-dot {
+    animation: desk-dot 0.9s ease-in-out forwards;
+  }
+  @keyframes desk-dot {
+    from { offset-distance: 0%; }
+    to { offset-distance: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .desk-sweep { animation: none; }
+    .desk-dot { display: none; }
+  }
   .glow-brand {
     box-shadow: 0 0 20px rgba(14, 165, 233, 0.15);
   }

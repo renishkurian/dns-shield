@@ -39,7 +39,7 @@ API keys (when used) are stored in the local SQLite `SystemSetting` table. Usage
 
 ### Fallback AI
 
-Turn on **Use a fallback AI** to retry failed requests on an OpenAI-compatible server such as OmniRoute. Set its base URL (including `/v1`), API key and model. While it is on, a rate-limited Claude account is skipped straight away instead of waited for. Both attempts appear in **AI Usage Logs**; the second has the provider `fallback`.
+Turn on **Use a fallback AI** to retry failed requests on an OpenAI-compatible server such as OmniRoute. Set its base URL (including `/v1`), API key and model. You can list several models separated by commas (for example `my-combo, auto/best-free`); they are tried in order until one answers. While it is on, a rate-limited Claude account is skipped straight away instead of waited for. Every attempt appears in **AI Usage Logs**; fallback attempts have the provider `fallback`.
 
 ### Claude Browser accounts
 

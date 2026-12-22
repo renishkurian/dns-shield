@@ -41,6 +41,13 @@ class PresenceTests(TestCase):
         with mock.patch.object(runtime_stats, 'read', return_value=None):
             self.assertFalse(self.client.get('/api/clients/live').json()['available'])
 
+    def test_query_log_device_filter_is_exact(self):
+        self.client.force_login(get_user_model().objects.create_user('u', password='x'))
+        for ip in ('192.168.0.10', '192.168.0.102'):
+            QueryLog.objects.create(domain='x.com', client_ip=ip, status='allowed')
+        data = self.client.get('/api/queries?device=192.168.0.10&page=1&page_size=50').json()
+        self.assertEqual([q['client_ip'] for q in data['results']], ['192.168.0.10'])
+
 
 class PrivateDnsNameTests(TestCase):
     def setUp(self):
