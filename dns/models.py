@@ -89,6 +89,16 @@ class Client(models.Model):
         return self.name or self.hostname or self.ip
 
 
+class PrivateDnsName(models.Model):
+    """A secret Private DNS (DNS-over-TLS) name given to one phone."""
+    label = models.CharField(max_length=63, unique=True)
+    client = models.OneToOneField(Client, on_delete=models.CASCADE, related_name='private_dns_name')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f'Private DNS name for {self.client}'
+
+
 class VPNServer(models.Model):
     name = models.CharField(max_length=100, default='wg0')
     private_key = models.CharField(max_length=100) # Should be encrypted in production

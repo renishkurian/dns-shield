@@ -145,6 +145,8 @@ urlpatterns = [
 
     # Per-Client details (Phase 22)
     path('clients/<int:pk>/history', views.ClientHistoryView.as_view()),
+    path('private-dns', views.PrivateDnsNamesView.as_view()),
+    path('private-dns/<int:pk>', views.PrivateDnsNameDetailView.as_view()),
     path('clients/live', views.LiveClientsView.as_view()),
     path('clients/<int:pk>/stats', views.ClientStatsView.as_view()),
 

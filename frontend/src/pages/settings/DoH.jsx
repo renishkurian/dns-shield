@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import PropTypes from 'prop-types'
 import Layout from '../../components/Layout'
+import PrivateDnsNames from '../../components/PrivateDnsNames'
 import { CheckCircle, ChevronRight, Shield, Globe, Terminal, Smartphone, Copy, Lock, Info } from 'lucide-react'
 
 const STEPS = [
@@ -39,6 +40,7 @@ export default function DoHSetup({ user }) {
   return (
     <Layout user={user} currentPath="/settings/doh" title="Private DNS Setup">
       <div className="max-w-2xl">
+        {user?.role === 'admin' && <PrivateDnsNames />}
         <h2 className="text-xl font-bold text-white mb-1">Android Private DNS Setup</h2>
         <p className="text-slate-500 text-sm mb-2">
           Android Private DNS uses <strong className="text-white">DNS-over-TLS (DoT) on port 853</strong> — not HTTPS.

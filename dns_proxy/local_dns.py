@@ -9,6 +9,8 @@ import threading
 import dnslib
 from dnslib import RR, QTYPE, A, AAAA, CNAME
 
+from dns_proxy import private_names
+
 logger = logging.getLogger('dns_proxy')
 
 SVCB = 64  # not named in dnslib
@@ -86,9 +88,12 @@ class LocalDnsStore:
         domain = str(request.q.qname).rstrip('.').lower()
         qtype = request.q.qtype
 
+        # Phones at home reach their own Private DNS name directly.
+        key = private_names.parent_of(domain) or domain
+
         with self._lock:
-            cname = self.cname_records.get(domain)
-            arec = self.a_records.get(domain)
+            cname = self.cname_records.get(key)
+            arec = self.a_records.get(key)
 
         # CNAME takes precedence for the name (Pi-hole style)
         if cname:

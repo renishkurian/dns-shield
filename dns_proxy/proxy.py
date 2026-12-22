@@ -9,6 +9,7 @@ import logging
 import asyncio
 import ipaddress
 import queue
+import socket
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -16,7 +17,7 @@ from functools import lru_cache
 import dnslib
 from dnslib.server import BaseResolver
 
-from dns_proxy import cache, dns_logger, forwarder, hit_counters, presence, runtime_stats, wire
+from dns_proxy import cache, dns_logger, forwarder, hit_counters, presence, private_names, runtime_stats, wire
 from dns_proxy.local_dns import get_local_dns
 from dns_proxy.log_exclusions import is_domain_log_excluded
 
@@ -752,6 +753,7 @@ class StateRefresher:
             close_old_connections()
             _client_state()
             is_shield_active()
+            private_names.refresh()
         except Exception as exc:
             logger.debug(f"state refresh failed: {exc}")
 
@@ -922,6 +924,46 @@ DOT_PORT = 853
 DOT_IDLE_TIMEOUT = 60.0      # phones reuse one connection; each new one costs a TLS handshake
 DOT_MAX_CONNECTIONS = 512
 DOT_CERT_CHECK_SECONDS = 3600
+RELAY_HOST, RELAY_PORT = '127.0.0.1', 8853   # a tunnel from a public server ends here
+RELAY_HANDSHAKE_TIMEOUT = 10.0
+
+
+def _from_home(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_loopback
+
+
+def _without_block_page(reply: bytes | None, page_ip: str) -> bytes | None:
+    """The block page lives on the home network. A phone elsewhere would wait
+    for it to time out, so give it 0.0.0.0, which fails at once."""
+    if not reply or not page_ip or ':' in page_ip:
+        return reply
+    tail = b'\x00\x04' + socket.inet_aton(page_ip)
+    if (reply[6:8] == b'\x00\x01' and reply.endswith(tail)
+            and int.from_bytes(reply[-10:-6], 'big') <= BLOCK_PAGE_TTL):
+        return reply[:-4] + b'\x00' * 4
+    return reply
+
+
+class _AwayResolver:
+    """The normal resolver, for phones outside the home."""
+
+    def __init__(self, resolver):
+        self._resolver = resolver
+
+    def _page_ip(self):
+        m = self._resolver.matcher
+        return getattr(m, 'block_page_ip', '') if getattr(m, 'block_mode', '') == 'block_page' else ''
+
+    def fast_resolve(self, data, client_ip):
+        reply, q, rate_state = self._resolver.fast_resolve(data, client_ip)
+        return _without_block_page(reply, self._page_ip()), q, rate_state
+
+    def slow_resolve(self, *args):
+        return _without_block_page(self._resolver.slow_resolve(*args), self._page_ip())
 
 
 class DoTServer:
@@ -937,34 +979,74 @@ class DoTServer:
         self.certfile = certfile
         self.keyfile = keyfile
         self._server = None
+        self._relay = None
         self._thread = None
         self._loop = None
         self._conns = 0
+        self.refused = 0
+        self._named = {}      # open connections that used a phone's own name
         self._pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix='dot-slow')
 
-    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    async def _handle_relayed(self, reader, writer):
+        await self._handle(reader, writer, relayed=True)
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, relayed: bool = False):
         from dns_proxy.server import serve_stream
         if self._conns >= DOT_MAX_CONNECTIONS:
             writer.close()
             return
         peer = writer.get_extra_info('peername')
-        client_ip = peer[0] if peer else '0.0.0.0'
+        peer_ip = peer[0] if peer else '0.0.0.0'
+        away = relayed or not _from_home(peer_ip)
+        name = getattr(writer.get_extra_info('ssl_object'), 'dns_shield_name', None)
+        named_ip = private_names.client_for(name)
+        if away and named_ip is None:
+            self.refused += 1
+            writer.close()
+            return
+        client_ip = named_ip or peer_ip
         self._conns += 1
+        if named_ip:
+            self._named[writer] = name
         presence.tls_opened(client_ip)
         try:
-            await serve_stream(reader, writer, self.resolver, self._pool, DOT_IDLE_TIMEOUT, secure=True)
+            await serve_stream(reader, writer, _AwayResolver(self.resolver) if away else self.resolver,
+                               self._pool, DOT_IDLE_TIMEOUT, secure=True, client_ip=client_ip)
         finally:
+            self._named.pop(writer, None)
             self._conns -= 1
             presence.tls_closed(client_ip)
 
-    def _build_ssl_ctx(self) -> ssl.SSLContext:
+    def _remember_name(self, conn, name, _ctx):
+        conn.dns_shield_name = name
+
+    def _require_name(self, conn, name, _ctx):
+        """Relay listener: refuse unknown names before the handshake finishes."""
+        conn.dns_shield_name = name
+        if private_names.client_for(name) is None:
+            self.refused += 1
+            return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+
+    def _build_ssl_ctx(self, relay: bool = False) -> ssl.SSLContext:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.set_alpn_protocols(['dot'])
         ctx.load_cert_chain(certfile=self.certfile, keyfile=self.keyfile)
+        ctx.sni_callback = self._require_name if relay else self._remember_name
+        if relay:   # no resumed sessions: every connection must show its name
+            ctx.options |= ssl.OP_NO_TICKET
+            ctx.num_tickets = 0
         return ctx
 
-    async def _reload_renewed_cert(self, ctx: ssl.SSLContext):
+    async def _drop_cancelled(self):
+        """Hang up on phones whose name was removed."""
+        while True:
+            await asyncio.sleep(private_names.REFRESH_INTERVAL)
+            for writer, name in list(self._named.items()):
+                if private_names.client_for(name) is None:
+                    writer.close()
+
+    async def _reload_renewed_cert(self, *contexts: ssl.SSLContext):
         """Let's Encrypt renews the file in place; new connections must get the new one."""
         loaded = os.stat(self.certfile).st_mtime
         while True:
@@ -973,7 +1055,8 @@ class DoTServer:
                 current = os.stat(self.certfile).st_mtime
                 if current != loaded:
                     self._build_ssl_ctx()   # reject a half-written pair before touching the live one
-                    ctx.load_cert_chain(certfile=self.certfile, keyfile=self.keyfile)
+                    for ctx in contexts:
+                        ctx.load_cert_chain(certfile=self.certfile, keyfile=self.keyfile)
                     loaded = current
                     logger.info("DoT: loaded the renewed TLS certificate")
             except Exception as exc:
@@ -986,6 +1069,7 @@ class DoTServer:
         self._loop = asyncio.get_running_loop()
         try:
             ssl_ctx = self._build_ssl_ctx()
+            relay_ctx = self._build_ssl_ctx(relay=True)
         except Exception as exc:
             logger.error(f"DoT: failed to load TLS cert/key — {exc}. DoT disabled.")
             return
@@ -997,12 +1081,23 @@ class DoTServer:
             ssl=ssl_ctx,
         )
         logger.info(f"DoT listener on {self.host}:{DOT_PORT} (TLS)")
-        cert_watch = asyncio.create_task(self._reload_renewed_cert(ssl_ctx))
+        tasks = [asyncio.create_task(self._reload_renewed_cert(ssl_ctx, relay_ctx)),
+                 asyncio.create_task(self._drop_cancelled())]
+        try:
+            self._relay = await asyncio.start_server(
+                self._handle_relayed, host=RELAY_HOST, port=RELAY_PORT, ssl=relay_ctx,
+                ssl_handshake_timeout=RELAY_HANDSHAKE_TIMEOUT)
+            logger.info(f"DoT relay listener on {RELAY_HOST}:{RELAY_PORT} (listed names only)")
+        except OSError as exc:
+            logger.error(f"DoT relay listener not started: {exc}")
         try:
             async with self._server:
                 await self._server.serve_forever()
         finally:
-            cert_watch.cancel()
+            for task in tasks:
+                task.cancel()
+            if self._relay:
+                self._relay.close()
 
     def start_thread(self):
         """Start the DoT server in a daemon thread with its own event loop."""

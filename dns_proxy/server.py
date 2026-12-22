@@ -38,14 +38,15 @@ STREAM_MAX_PENDING = 64       # unanswered queries allowed per TCP/TLS connectio
 
 
 async def serve_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                       resolver, pool, idle_timeout: float, secure: bool = False):
+                       resolver, pool, idle_timeout: float, secure: bool = False,
+                       client_ip: str | None = None):
     """
     Answer length-prefixed DNS messages (TCP and DNS-over-TLS) until the client
     goes quiet. Queries run in parallel and replies go out as they are ready
     (RFC 7766 6.2.1.1), so one slow name can't hold up a phone's other lookups.
     """
     peer = writer.get_extra_info('peername')
-    client_ip = peer[0] if peer else '0.0.0.0'
+    client_ip = client_ip or (peer[0] if peer else '0.0.0.0')
     loop = asyncio.get_running_loop()
     slots = asyncio.Semaphore(STREAM_MAX_PENDING)
     pending = set()

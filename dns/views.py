@@ -2882,6 +2882,58 @@ class LiveClientsView(APIView):
         })
 
 
+def _private_dns_row(row, domain):
+    return {'id': row.id, 'client_id': row.client_id, 'device': str(row.client), 'ip': row.client.ip,
+            'hostname': f'{row.label}.{domain}', 'last_seen': row.client.last_seen, 'created_at': row.created_at}
+
+
+class PrivateDnsNamesView(APIView):
+    """Secret Private DNS names, one per phone."""
+    permission_classes = [IsAdminRole]
+    NETWORK = '10.53.53.'   # addresses that only identify phones; nothing is routed there
+
+    def get(self, request):
+        from dns.models import PrivateDnsName
+        from dns_proxy.private_names import base_domain
+        domain = base_domain()
+        rows = PrivateDnsName.objects.select_related('client').order_by('id')
+        return Response({'domain': domain, 'names': [_private_dns_row(r, domain) for r in rows]})
+
+    def post(self, request):
+        import secrets
+        from django.db import transaction
+        from dns.models import PrivateDnsName
+        from dns_proxy.private_names import base_domain
+        device = str(request.data.get('device', '')).strip()[:100]
+        if not device:
+            return Response({'error': 'Enter a name for the phone.'}, status=400)
+        prefix = re.sub(r'[^a-z0-9]+', '-', device.lower()).strip('-')[:20].strip('-') or 'phone'
+        label = prefix + '-' + ''.join(secrets.choice('abcdefghjkmnpqrstuvwxyz23456789') for _ in range(12))
+        with transaction.atomic():
+            for n in range(1, 255):
+                ip = f'{self.NETWORK}{n}'
+                # Never reuse an address that still has another phone's history.
+                if not Client.objects.filter(ip=ip).exists() and not QueryLog.objects.filter(client_ip=ip).exists():
+                    break
+            else:
+                return Response({'error': 'No free phone addresses left.'}, status=400)
+            client = Client.objects.create(ip=ip, name=device, device_type='phone')
+            row = PrivateDnsName.objects.create(label=label, client=client)
+        return Response(_private_dns_row(row, base_domain()), status=201)
+
+
+class PrivateDnsNameDetailView(APIView):
+    permission_classes = [IsAdminRole]
+
+    def delete(self, request, pk):
+        from dns.models import PrivateDnsName
+        row = PrivateDnsName.objects.select_related('client').filter(pk=pk).first()
+        if row is None:
+            return Response({'error': 'Not found'}, status=404)
+        row.client.delete()   # removes the name with it
+        return Response(status=204)
+
+
 class SystemProxyStatsView(APIView):
     """Live DNS engine metrics published by the proxy process."""
     def get(self, request):

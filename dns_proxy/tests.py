@@ -369,6 +369,120 @@ class PresenceTests(unittest.TestCase):
         self.assertIn('127.0.0.1', self.p._seen)
 
 
+class PrivateNameTests(unittest.TestCase):
+    """Real TLS connections to the DoT server and its relay listener."""
+
+    class Resolver:
+        class matcher:
+            block_mode, block_page_ip = 'block_page', '192.168.0.50'
+
+        def fast_resolve(self, data, client_ip):
+            return data + client_ip.encode(), None, None
+
+    @classmethod
+    def setUpClass(cls):
+        import subprocess
+        import tempfile
+        from unittest import mock
+        from dns_proxy import private_names, proxy
+        cls.names = private_names
+        cls.dir = tempfile.TemporaryDirectory()
+        cert, key = f'{cls.dir.name}/c.pem', f'{cls.dir.name}/k.pem'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-keyout', key,
+                        '-out', cert, '-subj', '/CN=t'], check=True, capture_output=True)
+        ports = []
+        for _ in range(2):
+            with socket.socket() as s:
+                s.bind(('127.0.0.1', 0))
+                ports.append(s.getsockname()[1])
+        cls.direct, cls.relay = ports
+        cls.patches = [mock.patch.object(proxy, 'DOT_PORT', cls.direct),
+                       mock.patch.object(proxy, 'RELAY_PORT', cls.relay),
+                       mock.patch.object(private_names, 'REFRESH_INTERVAL', 0.05)]
+        for p in cls.patches:
+            p.start()
+        cls.server = proxy.DoTServer(cls.Resolver(), '127.0.0.1', cert, key)
+        cls.server.start_thread()
+        for _ in range(100):
+            if cls.server._relay:
+                break
+            time.sleep(0.05)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        for p in cls.patches:
+            p.stop()
+        cls.dir.cleanup()
+
+    def setUp(self):
+        self.names._names = {'mum-abc.shield.test': '10.53.53.7'}
+        self.names._domain = 'shield.test'
+        self.addCleanup(setattr, self.names, '_names', {})
+
+    def connect(self, port, name):
+        import ssl
+        ctx = ssl.create_default_context()
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+        raw = socket.create_connection(('127.0.0.1', port), 5)
+        self.addCleanup(raw.close)
+        conn = ctx.wrap_socket(raw, server_hostname=name)
+        self.addCleanup(conn.close)
+        return conn
+
+    def ask(self, conn):
+        conn.sendall(struct.pack('!H', 2) + b'q=')
+        return conn.recv(100)[2:]
+
+    def test_relay_serves_only_listed_names(self):
+        self.assertEqual(self.ask(self.connect(self.relay, 'MUM-abc.shield.test')), b'q=10.53.53.7')
+        for name in ('shield.test', 'mum-abd.shield.test', None):
+            with self.subTest(name), self.assertRaises(OSError):
+                if not self.ask(self.connect(self.relay, name)):
+                    raise ConnectionError('closed without an answer')
+
+    def test_home_connections_need_no_name(self):
+        self.assertEqual(self.ask(self.connect(self.direct, 'shield.test')), b'q=127.0.0.1')
+        self.assertEqual(self.ask(self.connect(self.direct, 'mum-abc.shield.test')), b'q=10.53.53.7')
+
+    def test_direct_connections_from_the_internet_need_a_name(self):
+        from unittest import mock
+        from dns_proxy import proxy
+        self.assertFalse(proxy._from_home('8.8.8.8'))
+        self.assertTrue(proxy._from_home('192.168.0.71'))
+        with mock.patch.object(proxy, '_from_home', return_value=False):
+            self.assertEqual(self.ask(self.connect(self.direct, 'mum-abc.shield.test')), b'q=10.53.53.7')
+            with self.assertRaises(OSError):
+                if not self.ask(self.connect(self.direct, 'shield.test')):
+                    raise ConnectionError('closed without an answer')
+
+    def test_removed_name_is_disconnected(self):
+        conn = self.connect(self.relay, 'mum-abc.shield.test')
+        self.assertTrue(self.ask(conn))
+        self.names._names = {}
+        conn.settimeout(3)
+        self.assertEqual(conn.recv(10), b'')
+
+    def test_block_page_fails_fast_away_from_home(self):
+        from types import SimpleNamespace
+        from dns_proxy.proxy import _without_block_page
+        reply = _block_reply(_q('ad.example'), 'block_page', SimpleNamespace(block_page_ip='192.168.0.50')).pack()
+        out = dnslib.DNSRecord.parse(_without_block_page(reply, '192.168.0.50'))
+        self.assertEqual(str(out.rr[0].rdata), '0.0.0.0')
+        local = _q('nas.example').reply()
+        local.add_answer(*dnslib.RR.fromZone('nas.example 300 A 192.168.0.50'))
+        self.assertEqual(_without_block_page(local.pack(), '192.168.0.50'), local.pack())
+
+    def test_phone_name_resolves_to_the_home_address(self):
+        from dns_proxy.local_dns import LocalDnsStore
+        store = LocalDnsStore.__new__(LocalDnsStore)
+        store._lock = threading.RLock()
+        store.a_records, store.cname_records = {'shield.test': {'ip': '192.168.0.50', 'ttl': 60}}, {}
+        rr = store.resolve(_q('mum-abc.shield.test'))[0].rr[0]
+        self.assertEqual((str(rr.rname), str(rr.rdata)), ('mum-abc.shield.test.', '192.168.0.50'))
+        self.assertIsNone(store.resolve(_q('other.shield.test')))
+
+
 class LocalNameTests(unittest.TestCase):
     def test_local_name_never_leaks_public_https_records(self):
         from dns_proxy.local_dns import LocalDnsStore
