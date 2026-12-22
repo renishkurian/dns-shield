@@ -214,7 +214,7 @@ DNS Shield includes built-in tools for testing and maintaining high-performance 
   ```bash
   python3 manage.py seed_data --queries 100
   ```
-- **Clear Logs**: Instantly wipe all query logs for a fresh start.
+- **Clear Logs**: Wipe all query logs, or only the selected device's, from the Query Log page.
   ```bash
   python3 manage.py seed_data --clear
   ```

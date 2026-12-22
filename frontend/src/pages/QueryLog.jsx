@@ -283,6 +283,8 @@ function RowContextMenu({ x, y, entry, onClose, onAction }) {
     { key: 'analytics', label: 'View Domain Analytics', icon: Activity },
     { key: 'copy_domain', label: 'Copy Domain', icon: Copy },
     { key: 'copy_client', label: 'Copy Client IP', icon: Copy },
+    { sep: true },
+    { key: 'clear_device', label: "Clear This Device's Logs", icon: Trash, danger: true },
   ]
 
   return (
@@ -333,7 +335,7 @@ RowContextMenu.propTypes = {
 }
 
 export default function QueryLog({ user, initialQueries = [] }) {
-  const { alert, confirm } = useAlert()
+  const { alert, confirm, addToast } = useAlert()
   const initialClient = getQueryParam('client')
   const initialDevice = getQueryParam('device')
   const initialDomain = getQueryParam('domain')
@@ -450,6 +452,9 @@ export default function QueryLog({ user, initialQueries = [] }) {
       case 'copy_client':
         if (clientIp) await copyText(clientIp, 'Client IP')
         break
+      case 'clear_device':
+        if (clientIp) await clearLogs(clientIp)
+        break
       default:
         break
     }
@@ -564,19 +569,35 @@ export default function QueryLog({ user, initialQueries = [] }) {
     }))
   }
 
-  const clearLogs = async () => {
-    if (!(await confirm('Permanently clear ALL query logs?'))) return
-    setActing({ domain: 'Clearing...', type: 'clear' })
-    const res = await fetch('/api/system/clear-queries', {
-      method: 'POST',
-      headers: { 'X-CSRFToken': getCsrf() }
-    })
-    setActing(null)
-    if (res.ok) {
-      setEntries([])
-      setTotal(0)
-      setTotalPages(1)
-      setPage(1)
+  // With an IP, clears only that device. Without one, clears every device.
+  const clearLogs = async (ip = '') => {
+    const name = deviceName(ip)
+    const ok = await confirm(
+      ip
+        ? `Permanently delete all query logs of ${name === ip ? ip : `${name} (${ip})`}? This includes entries hidden by your other filters. Other devices keep their logs.`
+        : 'Permanently delete the query logs of ALL devices? Dashboard statistics start again from zero.',
+      { title: ip ? `Clear logs of ${name}` : 'Clear all logs', confirmLabel: ip ? 'Clear this device' : 'Clear all', danger: true },
+    )
+    if (!ok) return
+    setActing({ domain: '', type: 'clear' })
+    try {
+      const res = await fetch('/api/system/clear-queries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
+        body: JSON.stringify(ip ? { device: ip } : {}),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok) {
+        setSelectedEntry(null)
+        addToast(`Cleared ${(data.deleted || 0).toLocaleString()} log entries${ip ? ` of ${name}` : ''}.`, 'success')
+        await loadPage(1, filtersRef.current)
+      } else {
+        await alert(data.error || 'Could not clear the logs.', 'error')
+      }
+    } catch {
+      await alert('Could not reach DNS Shield. The logs may not have been cleared.', 'error')
+    } finally {
+      setActing(null)
     }
   }
 
@@ -592,6 +613,8 @@ export default function QueryLog({ user, initialQueries = [] }) {
 
   const liveUnavailable = liveFailed || (live && !live.available)
   const devices = (!liveUnavailable && live?.devices) || []
+  const deviceName = (ip) => devices.find(d => d.ip === ip)?.name || ip
+  const clearing = acting?.type === 'clear'
   const deviceMissing = filters.device && !devices.some(d => d.ip === filters.device)
 
   return (
@@ -647,8 +670,23 @@ export default function QueryLog({ user, initialQueries = [] }) {
 
           <div className="h-4 w-px bg-slate-700 mx-1 hidden sm:block" />
 
-          <button onClick={clearLogs} className="btn-ghost text-red-400">
-            <Trash size={14} /> Clear
+          {filters.device && (
+            <button
+              onClick={() => clearLogs(filters.device)}
+              disabled={clearing}
+              className="btn-ghost text-red-400 disabled:opacity-40"
+              title={`Delete only the logs of ${deviceName(filters.device)}`}
+            >
+              <Trash size={14} /> Clear <span className="max-w-[9rem] truncate">{deviceName(filters.device)}</span>
+            </button>
+          )}
+          <button
+            onClick={() => clearLogs()}
+            disabled={clearing}
+            className="btn-ghost text-red-400 disabled:opacity-40"
+            title="Delete the logs of every device"
+          >
+            <Trash size={14} /> Clear all
           </button>
           <button onClick={() => window.open('/api/queries/export', '_blank')} className="btn-ghost">
             <Download size={14} /> CSV

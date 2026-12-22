@@ -5,6 +5,7 @@ Organized by feature area with role-based access control.
 import csv
 import io
 import json
+import logging
 import re
 import subprocess
 import asyncio
@@ -107,6 +108,8 @@ class DomainTrustDetailView(APIView):
 
 from blocks.models import BlockedDomain, Pattern, Adlist, GravityDomain, AllowedDomain, BlockGroup, AppCategory, AppControl
 from users.models import UserProfile
+
+logger = logging.getLogger(__name__)
 
 
 # ─── AUTH ─────────────────────────────────────────────────────────────────────
@@ -2667,13 +2670,51 @@ class SeedDataView(APIView):
 
 
 class ClearQueryLogView(APIView):
+    """Delete all query logs, or only one device's when `device` (its IP) is sent."""
+    BATCH = 5000   # short deletes, so the DNS logger is not locked out of SQLite
+
+    @staticmethod
+    def cleared_key(ip='all'):
+        return f'querylog:cleared:{ip}'
+
     def post(self, request):
-        from dns.models import QueryLog
+        import ipaddress
+        from django.core.cache import cache
+        from dns_proxy.presence import NEW_DEVICE_WINDOW
+
+        device = None
+        # A blank or bad device must never fall through to "delete everything".
+        if 'device' in request.data or 'device' in request.query_params:
+            try:
+                device = str(ipaddress.ip_address(
+                    str(request.data.get('device', request.query_params.get('device'))).strip()))
+            except ValueError:
+                return Response({'error': 'That is not a valid device address.'}, status=400)
         try:
-            QueryLog.objects.all().delete()
-            return Response({'status': 'ok', 'message': 'Cleared all logs'})
-        except Exception as e:
-            return Response({'error': str(e)}, status=500)
+            if device:
+                deleted = self._clear_device(device)
+            else:
+                deleted, _ = QueryLog.objects.all().delete()
+        except Exception:
+            logger.exception('Could not clear query logs')
+            return Response({'error': 'Could not clear the logs. Please try again.'}, status=500)
+        try:
+            # With its history gone, a familiar device would otherwise be shown as new.
+            cache.set(self.cleared_key(device or 'all'), True, NEW_DEVICE_WINDOW + 60)
+        except Exception:
+            pass
+        return Response({'status': 'ok', 'deleted': deleted})
+
+    def _clear_device(self, ip):
+        rows = QueryLog.objects.filter(client_ip=ip).order_by()
+        newest = rows.aggregate(m=Max('id'))['m']
+        deleted = 0
+        while newest is not None:
+            ids = list(rows.filter(id__lte=newest).values_list('id', flat=True)[:self.BATCH])
+            if not ids:
+                break
+            deleted += QueryLog.objects.filter(id__in=ids).delete()[0]
+        return deleted
     
     def delete(self, request):
         return self.post(request)
@@ -2880,7 +2921,16 @@ class LiveClientsView(APIView):
         known = {c.ip: c for c in Client.objects.filter(ip__in=[d['ip'] for d in live])}
         cutoff = dj_timezone.now() - timedelta(seconds=presence.NEW_DEVICE_WINDOW)
 
+        try:
+            from django.core.cache import cache
+            cleared = cache.get_many([ClearQueryLogView.cleared_key(ip)
+                                      for ip in ['all', *(d['ip'] for d in live)]])
+        except Exception:
+            cleared = {}
+
         def is_new(ip, client):
+            if any(ClearQueryLogView.cleared_key(k) in cleared for k in ('all', ip)):
+                return False   # its history was just deleted, so nobody can tell
             if client and client.last_seen and client.last_seen < cutoff:
                 return False
             return not QueryLog.objects.filter(client_ip=ip, timestamp__lt=cutoff).exists()

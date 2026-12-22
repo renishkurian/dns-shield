@@ -326,7 +326,7 @@ export default function Documentation({ user: currentUser }) {
                 ['GET',  '/api/system/unbound/detect',  'Auto-detect local Unbound.'],
                 ['GET',  '/api/system/backup',          'Download config backup (JSON). Secrets only with ?include_secrets=true.'],
                 ['POST', '/api/system/seed-data',       'Seed test queries. Body: { count }.'],
-                ['POST', '/api/system/clear-queries',   'Delete all query logs.'],
+                ['POST', '/api/system/clear-queries',   'Delete all query logs, or only one device\'s when you send {"device": "<its IP>"}.'],
               ]},
               { title: 'Clients & Groups', rows: [
                 ['GET',    '/api/clients',                 'List all clients.'],
