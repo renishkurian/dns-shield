@@ -12,7 +12,9 @@ DNS Shield is a modern, high-performance DNS management platform designed for Ra
 - **Gravity Update Engine**: Automated adlist management with support for multiple formats (hosts, ABP, plain).
 - **SafeSearch Integration**: Force SafeSearch for Google, Bing, YouTube, DuckDuckGo, and Yandex at the DNS level.
 - **Network Management**: Integrated `iptables` management to prevent DNS bypass (blocks DoT/DoH from clients).
-- **Private DNS (DoH) Wizard**: Built-in guide for setting up DNS-over-HTTPS via Cloudflare Tunnel for secure mobile browsing.
+- **Private DNS for phones**: DNS-over-TLS for Android at home and on mobile data, with a separate secret name for each phone (see below).
+- **Connected now**: Live list of active devices on the Dashboard and Clients pages.
+- **Encrypted upstream** (optional): Unbound can send lookups over TLS, so your internet provider can't read them.
 - **Role-Based Access**: Multi-user support with Admin and Viewer roles.
 - **Modern Dashboard**: Responsive, dark-mode-first UI with Canvas-rendered traffic analytics.
 - **Smart AI Integration**: Optional LLM-powered client profiling, threat insight, domain explain, app-domain generation, and browsing classification reports (see below).
@@ -116,7 +118,7 @@ To install DNS Shield on a fresh Debian Bookworm system (e.g., Raspberry Pi 4/5)
 
 3. **Access the dashboard**:
    - URL: `http://<your-pi-ip>`
-   - Default Login: `admin` / `changeme123`
+   - Default Login: `admin` / `changeme123`. **Change this password straight away** under **Profile**; it is public.
 
 ---
 
@@ -135,6 +137,72 @@ To install DNS Shield on a fresh Debian Bookworm system (e.g., Raspberry Pi 4/5)
   sudo chmod 440 /etc/sudoers.d/dns-shield
   sudo visudo -cf /etc/sudoers.d/dns-shield
   ```
+
+---
+
+## 📱 Private DNS for Phones
+
+Android's Private DNS uses DNS-over-TLS on TCP port 853. The examples use `dns.example.com` and `203.0.113.10`; replace them with your own domain and public server. **Never commit real phone names, server addresses or keys.**
+
+1. **Certificate** for the domain and every phone name:
+   ```bash
+   sudo certbot certonly --dns-cloudflare \
+     --dns-cloudflare-credentials /etc/cloudflare/token.ini \
+     -d dns.example.com -d "*.dns.example.com"
+   ```
+2. **Domain**: set the `private_dns_domain` setting to `dns.example.com`. Under **Local DNS**, point `dns.example.com` to the Pi so phones at home connect directly.
+3. **Phone name**: under **Settings → DoH / Private DNS**, add the phone and enter its name on the phone as the *Private DNS provider hostname*.
+
+Connections from outside are refused unless they use a listed name. Removing a phone disconnects it within seconds. The name is visible to the network the phone is on, so it keeps strangers out but is not as strong as a password.
+
+### Reaching the Pi without port forwarding
+
+A public server can pass port 853 to the Pi through an SSH tunnel that the Pi opens. TLS ends on the Pi, so the server can't read the lookups.
+
+- **On the Pi**, DNS Shield listens on `127.0.0.1:8853` for relayed connections. Create a key used only for the tunnel, and a systemd service that keeps this running:
+  ```bash
+  while echo; do sleep 15; done | ssh -T -i ~/.ssh/dns_relay -o IdentitiesOnly=yes \
+    -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+    -R 127.0.0.1:8853:127.0.0.1:8853 user@203.0.113.10
+  ```
+- **On the server**, limit that key in `~/.ssh/authorized_keys`. It can only open this tunnel, and the port is freed if the Pi goes quiet for 60 seconds:
+  ```
+  restrict,port-forwarding,permitlisten="127.0.0.1:8853",permitopen="127.0.0.1:1",command="while read -t 60 _; do :; done; kill $PPID" ssh-ed25519 AAAA...
+  ```
+- **On the server**, listen on port 853 with `/etc/systemd/system/dns-tls.socket`:
+  ```ini
+  [Socket]
+  ListenStream=0.0.0.0:853
+  [Install]
+  WantedBy=sockets.target
+  ```
+  and `/etc/systemd/system/dns-tls.service`:
+  ```ini
+  [Service]
+  ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:8853
+  DynamicUser=yes
+  ```
+  Then run `sudo systemctl enable --now dns-tls.socket` and allow TCP 853 in the firewall.
+- **In public DNS**, add an `A` record for `*.dns.example.com` pointing to the server, with any proxy off.
+
+---
+
+## 🔒 Security & Privacy
+
+- **Encrypt upstream lookups**: create `/etc/unbound/unbound.conf.d/dns-over-tls.conf`, run `sudo unbound-checkconf`, then restart Unbound. This example uses Cloudflare's malware-blocking resolver, which will see your lookups instead of your internet provider:
+  ```
+  server:
+      tls-cert-bundle: "/etc/ssl/certs/ca-certificates.crt"
+  forward-zone:
+      name: "."
+      forward-tls-upstream: yes
+      forward-addr: 1.1.1.2@853#security.cloudflare-dns.com
+      forward-addr: 1.0.0.2@853#security.cloudflare-dns.com
+  ```
+- **Leave Extra Upstream Servers empty** if you encrypt upstream. They are contacted unencrypted whenever Unbound can't answer.
+- **Backups** leave out AI keys, Claude sessions, API tokens and VPN private keys unless you tick *include secrets*. Keep files with secrets private. Alert destinations such as webhook URLs are always included. Phone names never are.
+- **Key files** must be readable only by their owner, for example `sudo chmod 600 /etc/cloudflare/token.ini`. Scripts that hold a token need `chmod 700`.
+- **Never commit** `.env`, `.secret_key`, database files, certificates or backups.
 
 ---
 

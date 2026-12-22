@@ -23,3 +23,6 @@ static/dist/
 .DS_Store
 .idea/
 .vscode/
+*.pem
+*.key
+*backup*.json

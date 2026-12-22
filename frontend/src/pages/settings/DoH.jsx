@@ -44,7 +44,7 @@ export default function DoHSetup({ user }) {
         <h2 className="text-xl font-bold text-white mb-1">Android Private DNS Setup</h2>
         <p className="text-slate-500 text-sm mb-2">
           Android Private DNS uses <strong className="text-white">DNS-over-TLS (DoT) on port 853</strong> — not HTTPS.
-          Cloudflare Tunnel only handles HTTP traffic so it can't carry DoT. You need port 853 open directly on your server.
+          Cloudflare Tunnel only handles HTTP traffic so it can't carry DoT. Port 853 must reach DNS Shield, through your router or a relay server.
         </p>
         <div className="flex items-start gap-2 bg-amber-500/10 border border-amber-500/25 rounded-lg p-3 mb-6 text-xs text-amber-300">
           <Info size={14} className="shrink-0 mt-0.5" />
@@ -90,7 +90,7 @@ chmod 600 /etc/cloudflare/token.ini
 certbot certonly \\
   --dns-cloudflare \\
   --dns-cloudflare-credentials /etc/cloudflare/token.ini \\
-  -d ${domain}`}</Code>
+  -d ${domain} -d "*.${domain}"`}</Code>
               <p className="text-slate-500 text-xs">Cert lands at <code>/etc/letsencrypt/live/{domain}/</code> — DNS Shield finds it automatically.</p>
             </div>
 
@@ -137,9 +137,10 @@ chmod 600 /etc/ssl/dns-shield/privkey.pem`}</Code>
 
         {step === 3 && (
           <div className="card space-y-4">
-            <h3 className="font-semibold text-white">Step 3: Open port 853 on your router</h3>
+            <h3 className="font-semibold text-white">Step 3: Make port 853 reachable from outside</h3>
             <p className="text-slate-400 text-xs">
-              Port 853 TCP must be forwarded from your router to this server. Also open it in iptables:
+              If you have a public server, relay port 853 through it and skip the router (see Documentation → Private DNS for Phones).
+              Otherwise, port 853 TCP must be forwarded from your router to this server. Also open it in iptables:
             </p>
             <Code id="iptables-cmd">{`# Allow inbound DoT
 iptables -A INPUT -p tcp --dport 853 -j ACCEPT
@@ -174,7 +175,7 @@ kdig -d @${domain} +tls google.com A`}</Code>
               <div className="flex items-start gap-2">
                 <span className="badge-blue shrink-0">3</span>
                 <div className="flex-1">
-                  Enter your hostname (just the domain, no <code>https://</code> or path):
+                  Enter the phone's own name from <strong className="text-white">Phones away from home</strong> above (no <code>https://</code>). The shared name below works only at home:
                   <div className="bg-surface-100 rounded px-2 py-1 mt-1 font-mono text-brand-400 flex items-center gap-1">
                     {domain}
                     <CopyBtn id="android-hostname" text={domain} />
@@ -188,7 +189,7 @@ kdig -d @${domain} +tls google.com A`}</Code>
             </div>
             <div className="p-3 bg-green-500/10 border border-green-500/25 rounded-lg text-xs text-green-400 flex items-center gap-2">
               <CheckCircle size={14} />
-              All DNS from your Android (including mobile data) will now go through DNS Shield.
+              With its own name, this phone uses DNS Shield at home and on mobile data.
             </div>
             <div className="flex gap-2">
               <button onClick={() => setStep(3)} className="btn-ghost">Back</button>

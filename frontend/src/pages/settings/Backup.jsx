@@ -140,14 +140,14 @@ export default function Backup({ user }) {
                 className="mt-0.5 accent-brand-500"
               />
               <span className="text-xs text-slate-300">
-                Include VPN private keys
+                Include secrets (VPN private keys, AI keys and API tokens)
               </span>
             </label>
             {includeSecrets && (
               <div className="flex items-start gap-2 bg-red-500/10 border border-red-500/25 rounded-lg p-3 mb-4">
                 <AlertTriangle size={15} className="text-red-400 shrink-0 mt-0.5" />
                 <p className="text-xs text-red-300">
-                  This file will contain your VPN private keys. Store it securely and never share it.
+                  This file will contain your VPN private keys, AI keys, Claude sessions and API tokens. Store it securely and never share it.
                 </p>
               </div>
             )}

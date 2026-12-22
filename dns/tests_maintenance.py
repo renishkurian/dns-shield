@@ -148,3 +148,36 @@ class SideFileTests(TestCase):
             _fix_side_file_perms(db)
             for suffix in ('-wal', '-shm'):
                 self.assertEqual(os.stat(db + suffix).st_mode & 0o777, 0o660)
+
+
+class BackupSecretsTests(TestCase):
+    SECRETS = {'ai_api_key': 'k1-secret', 'ai_fallback_api_key': 'k2-secret',
+               'ai_claude_browser_accounts': '[{"session_key": "k3-secret"}]', 'api_token_7': 'k4-secret'}
+
+    def setUp(self):
+        from dns.models import SystemSetting
+        for key, value in {**self.SECRETS, 'block_mode': 'null_ip'}.items():
+            SystemSetting.objects.update_or_create(key=key, defaults={'value': value})
+
+    def test_secrets_only_exported_when_asked(self):
+        import json
+        from dns.backup_manager import export_config
+        plain = json.dumps(export_config())
+        self.assertNotIn('-secret', plain)
+        self.assertIn('null_ip', plain)
+        full = json.dumps(export_config(include_secrets=True))
+        for n in range(1, 5):
+            self.assertIn(f'k{n}-secret', full)
+
+    def test_replace_keeps_secrets_and_phone_names(self):
+        from dns.backup_manager import export_config, import_config
+        from dns.models import Client, PrivateDnsName, SystemSetting
+        phone = Client.objects.create(ip='10.53.53.1', name='Phone')
+        PrivateDnsName.objects.create(label='phone-x', client=phone)
+        backup = export_config()
+        Client.objects.create(ip='192.168.0.9', name='Added later')
+        import_config(backup, mode='replace')
+        for key, value in self.SECRETS.items():
+            self.assertEqual(SystemSetting.objects.get(key=key).value, value)
+        self.assertEqual(PrivateDnsName.objects.get().client.ip, '10.53.53.1')
+        self.assertFalse(Client.objects.filter(ip='192.168.0.9').exists())

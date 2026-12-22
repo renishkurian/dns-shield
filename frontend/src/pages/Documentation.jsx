@@ -113,6 +113,7 @@ export default function Documentation({ user: currentUser }) {
                 { icon: BarChart2, title: 'Upstream Servers Chart', desc: 'Per-resolver breakdown: Cache, Cloudflare, Google, Blocked.' },
                 { icon: List, title: 'Top Domains', desc: 'Top 10 blocked and top 10 allowed domains (24h).' },
                 { icon: Users, title: 'Top Clients', desc: 'Most active devices with name labels.' },
+                { icon: Wifi, title: 'Connected Now', desc: 'Devices that made a lookup in the last 5 minutes, and whether they use Private DNS. Also on the Clients page.' },
               ]} />
             </Section>
 
@@ -223,6 +224,27 @@ export default function Documentation({ user: currentUser }) {
               <p className="mt-3">Configure at <code className="text-xs">Settings → AI Integrations</code>. Supports Gemini, Claude, OpenAI.</p>
             </Section>
 
+            <Section icon={Lock} title="Private DNS for Phones" color="green" badge="New">
+              <p>Android phones can use DNS Shield at home and on mobile data over encrypted DNS-over-TLS (port 853).</p>
+              <ul className="list-disc ml-5 space-y-1 mt-2">
+                <li>Add each phone in <code className="text-xs">Settings → DoH / Private DNS</code>. It gets its own secret name, like <code className="text-xs">my-phone-xxxxxxxxxxxx.dns.example.com</code>.</li>
+                <li>On the phone, open <strong>Private DNS → Private DNS provider hostname</strong> and enter that name.</li>
+                <li>From outside the home, only listed names are served. The shared name works only at home.</li>
+                <li>Treat the name like a password. If a phone is lost, remove it and its name stops working within seconds.</li>
+                <li>If the phone loses internet because the home connection is down, set Private DNS to <strong>Automatic</strong>.</li>
+              </ul>
+              <p className="mt-2">No port forwarding: a public server can relay port 853 through an SSH tunnel that the Pi opens. Encryption ends on the Pi, so the server cannot read the lookups. Setup steps are in <code className="text-xs">README.md</code>.</p>
+            </Section>
+
+            <Section icon={Key} title="Security & Privacy" color="slate" badge="New">
+              <FeatureGrid items={[
+                { icon: Lock, title: 'Encrypted Upstream', desc: 'Unbound can send lookups over TLS, so your internet provider cannot read them. Leave Extra Upstream Servers empty: they are contacted unencrypted.' },
+                { icon: Shield, title: 'DNSSEC', desc: 'Unbound checks signatures and rejects forged answers.' },
+                { icon: HardDrive, title: 'Safe Backups', desc: 'AI keys, Claude sessions, API tokens and VPN private keys are left out unless you tick "include secrets". Phone names are never included.' },
+                { icon: Users, title: 'Change the Default Password', desc: 'The installer creates a well-known admin password. Change it in Profile straight after installing.' },
+              ]} />
+            </Section>
+
             <Section icon={Users} title="Block Groups & Identity Filtering" color="blue">
               <ul className="list-disc ml-5 space-y-1">
                 <li>Create groups (e.g. "Kids", "IoT", "Work") in <code className="text-xs">Administration → Block Groups</code>.</li>
@@ -237,8 +259,8 @@ export default function Documentation({ user: currentUser }) {
                 { icon: Network, title: 'Network Map', desc: 'ARP scan discovers devices. Assign groups visually. Identify vendor and hostname.' },
                 { icon: Shield, title: 'WireGuard VPN', desc: 'Full peer management, config downloads, QR codes. Remote devices use your DNS Shield.' },
                 { icon: Globe, title: 'DoH Setup Wizard', desc: 'Step-by-step DNS-over-HTTPS via Cloudflare Tunnel for secure mobile DNS.' },
-                { icon: Globe, title: 'Unbound Integration', desc: 'Auto-detect Unbound. Zero queries to public providers. Config: Settings → DNS Config.' },
-                { icon: HardDrive, title: 'Backup / Teleporter', desc: 'Export full config JSON. Re-import on a new device. Config: Settings → Backup.' },
+                { icon: Globe, title: 'Unbound Integration', desc: 'Auto-detect Unbound. It can resolve names itself or forward them encrypted to a provider you choose. Config: Settings → DNS Config.' },
+                { icon: HardDrive, title: 'Backup / Teleporter', desc: 'Export config as JSON, without secrets by default. Re-import on a new device. Config: Settings → Backup.' },
               ]} />
             </Section>
           </div>
@@ -302,12 +324,16 @@ export default function Documentation({ user: currentUser }) {
                 ['GET',  '/api/system/shield-status',   'Current shield state: { active, remaining_seconds }.'],
                 ['POST', '/api/system/shield-toggle',   'Toggle shield. Body: { active, duration } (minutes).'],
                 ['GET',  '/api/system/unbound/detect',  'Auto-detect local Unbound.'],
-                ['GET',  '/api/system/backup',          'Download full config backup (JSON).'],
+                ['GET',  '/api/system/backup',          'Download config backup (JSON). Secrets only with ?include_secrets=true.'],
                 ['POST', '/api/system/seed-data',       'Seed test queries. Body: { count }.'],
                 ['POST', '/api/system/clear-queries',   'Delete all query logs.'],
               ]},
               { title: 'Clients & Groups', rows: [
                 ['GET',    '/api/clients',                 'List all clients.'],
+                ['GET',    '/api/clients/live',            'Devices active in the last 5 minutes.'],
+                ['GET',    '/api/private-dns',             'List phones and their secret names (Admin only).'],
+                ['POST',   '/api/private-dns',             'Add a phone. Body: { device }. Returns its secret name.'],
+                ['DELETE', '/api/private-dns/:id',         'Remove a phone. Its name stops working.'],
                 ['POST',   '/api/clients',                 'Register client. Body: { ip, name }.'],
                 ['PATCH',  '/api/clients/:id',             'Update client.'],
                 ['DELETE', '/api/clients/:id',             'Remove client.'],
@@ -339,7 +365,7 @@ export default function Documentation({ user: currentUser }) {
                 <div className="overflow-x-auto">
                   <table className="w-full text-sm">
                     <tbody>
-                      {group.rows.map(([m, p, d]) => <ApiRow key={p} method={m} path={p} desc={d} />)}
+                      {group.rows.map(([m, p, d]) => <ApiRow key={m + p} method={m} path={p} desc={d} />)}
                     </tbody>
                   </table>
                 </div>
@@ -365,12 +391,11 @@ export default function Documentation({ user: currentUser }) {
                 </thead>
                 <tbody className="divide-y divide-slate-800/40">
                   <CliRow cmd="python manage.py run_proxy" desc="Start the DNS proxy on port 53. Run with sudo in production." />
-                  <CliRow cmd="python manage.py update_gravity" desc="Download and ingest all configured adlists." />
-                  <CliRow cmd="python manage.py run_ai_worker" desc="Start the AI Behavioural Profiling and threat detection engine." color="text-purple-400" />
                   <CliRow cmd="python manage.py create_default_settings" desc="Initialise default system settings (run once after install)." />
                   <CliRow cmd="python manage.py seed_data --queries 100" desc="Populate DB with 100 realistic test queries (varied types, statuses, sources)." color="text-brand-400" />
                   <CliRow cmd="python manage.py seed_data --clear" desc="Permanently delete ALL query log entries. Use for a clean test state." color="text-red-400" />
                   <CliRow cmd="python manage.py seed_data --clear --queries 50" desc="Combined: wipe then immediately seed 50 entries." color="text-yellow-400" />
+                  <CliRow cmd="python manage.py db_maintenance" desc="Run database maintenance." />
                   <CliRow cmd="python manage.py migrate" desc="Apply DB migrations after version upgrades." />
                   <CliRow cmd="python manage.py createsuperuser" desc="Create a new admin user via CLI." />
                   <CliRow cmd="python manage.py collectstatic" desc="Collect static files for Nginx production serving." />

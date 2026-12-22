@@ -11,6 +11,7 @@ from datetime import datetime, timezone as dt_timezone
 
 from django.contrib.auth.models import User
 from django.db import transaction
+from django.db.models import Q
 from django.utils.dateparse import parse_time
 
 from blocks.models import (
@@ -54,6 +55,12 @@ REPLACE_WIPE_ORDER = [
 ]
 
 RUNTIME_SETTING_KEYS = frozenset({'matcher_reload_token', 'health_alert_state'})
+
+
+def _secret_settings() -> Q:
+    """AI keys, Claude sessions and API tokens."""
+    from dns.ai_service import HIDDEN_SETTINGS
+    return Q(key__in=HIDDEN_SETTINGS) | Q(key__startswith='api_token_')
 
 
 class BackupError(ValueError):
@@ -144,7 +151,8 @@ def export_config(include_secrets: bool = False) -> dict:
 
     system_settings = [
         SystemSettingSerializer(s).data
-        for s in SystemSetting.objects.exclude(key__in=RUNTIME_SETTING_KEYS).order_by('key')
+        for s in SystemSetting.objects.exclude(key__in=RUNTIME_SETTING_KEYS)
+        .exclude(Q(pk__in=[]) if include_secrets else _secret_settings()).order_by('key')
     ]
 
     vpn_servers = []
@@ -299,7 +307,14 @@ def import_config(payload: dict, mode: str = 'merge') -> tuple[bool, dict]:
         if mode == 'replace':
             for model in REPLACE_WIPE_ORDER:
                 if model is SystemSetting:
-                    model.objects.exclude(key__in=RUNTIME_SETTING_KEYS).delete()
+                    # A file without secrets can't restore them, so keep the current ones.
+                    keep = Q(key__in=RUNTIME_SETTING_KEYS)
+                    if not payload.get('include_secrets'):
+                        keep |= _secret_settings()
+                    model.objects.exclude(keep).delete()
+                elif model is Client:
+                    # Backups never hold Private DNS names; wiping them would cut phones off.
+                    model.objects.filter(private_dns_name__isnull=True).delete()
                 else:
                     model.objects.all().delete()
 
