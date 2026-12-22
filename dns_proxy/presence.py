@@ -13,6 +13,7 @@ logger = logging.getLogger('dns_proxy')
 
 ACTIVE_WINDOW = 300        # seconds since the last lookup that still count as "now"
 SAVE_INTERVAL = 300.0      # how often last_seen is written; must stay below the 15 min online window
+NEW_DEVICE_WINDOW = 600    # a device with no older lookups than this is shown as new
 MAX_TRACKED = 2000         # spoofed UDP sources must not grow this without limit
 
 _seen: dict[str, list] = {}   # ip -> [last plain lookup, last DNS-over-TLS lookup]

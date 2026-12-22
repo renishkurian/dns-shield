@@ -41,6 +41,19 @@ class PresenceTests(TestCase):
         with mock.patch.object(runtime_stats, 'read', return_value=None):
             self.assertFalse(self.client.get('/api/clients/live').json()['available'])
 
+    def test_only_devices_without_history_are_new(self):
+        self.client.force_login(get_user_model().objects.create_user('u', password='x'))
+        for ip, minutes in (('10.0.0.6', 60), ('10.0.0.7', 1)):
+            row = QueryLog.objects.create(domain='x.com', client_ip=ip, status='allowed')
+            QueryLog.objects.filter(pk=row.pk).update(timestamp=timezone.now() - timedelta(minutes=minutes))
+        Client.objects.create(ip='10.0.0.8', name='New phone')
+        for n in (5, 6, 7, 8):
+            presence.mark(f'10.0.0.{n}')
+        stats = {'published_at': time.time(), 'clients': presence.active()}
+        with mock.patch.object(runtime_stats, 'read', return_value=stats):
+            data = self.client.get('/api/clients/live').json()
+        self.assertEqual({d['ip'] for d in data['devices'] if d['is_new']}, {'10.0.0.7', '10.0.0.8'})
+
     def test_query_log_device_filter_is_exact(self):
         self.client.force_login(get_user_model().objects.create_user('u', password='x'))
         for ip in ('192.168.0.10', '192.168.0.102'):

@@ -184,3 +184,12 @@ def modules():
             state, detail = 'down', 'status check failed'
         out.append({'id': key, 'state': state, 'detail': detail})
     return out
+
+
+def last_ai_run():
+    """The newest AI attempt, so the desk can show when the AI has just worked."""
+    from dns.models import AIUsageLog
+    row = AIUsageLog.objects.exclude(provider='').order_by('-id').first()
+    if row is None:
+        return None
+    return {'id': row.id, 'feature': row.feature, 'ok': row.status == 'ok', 'fallback': row.provider == 'fallback'}

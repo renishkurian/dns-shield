@@ -2,7 +2,6 @@ import React from 'react'
 import PropTypes from 'prop-types'
 import { Link } from '@inertiajs/react'
 import { Lock, Wifi } from 'lucide-react'
-import useLiveDevices from '../hooks/useLiveDevices'
 
 function ago(epochSeconds) {
   const s = Math.max(0, Math.round(Date.now() / 1000 - epochSeconds))
@@ -11,9 +10,8 @@ function ago(epochSeconds) {
   return `${Math.floor(s / 60)}m ago`
 }
 
-export default function LiveDevices({ onName, limit }) {
-  const { live, failed } = useLiveDevices()
-
+/** Shows the result of useLiveDevices(). */
+export default function LiveDevices({ live, failed, onName, limit }) {
   const devices = live?.devices || []
   const shown = limit ? devices.slice(0, limit) : devices
   const minutes = Math.round((live?.window_seconds || 300) / 60)
@@ -49,6 +47,7 @@ export default function LiveDevices({ onName, limit }) {
                   : <span className="text-sm text-slate-300">Unknown device</span>}
                 <div className="text-[11px] text-slate-500 font-mono">{d.ip}</div>
               </div>
+              {d.is_new && <span className="badge-blue">New</span>}
               {!d.client_id && onName && (
                 <button onClick={() => onName(d.ip)} className="btn-ghost text-xs">Name it</button>
               )}
@@ -69,6 +68,8 @@ export default function LiveDevices({ onName, limit }) {
 }
 
 LiveDevices.propTypes = {
+  live: PropTypes.object,
+  failed: PropTypes.bool,
   onName: PropTypes.func,
   limit: PropTypes.number,
 }

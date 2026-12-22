@@ -73,6 +73,12 @@ class DeskTests(TestCase):
         self.client.force_login(get_user_model().objects.create_user('u', password='x'))
         self.assertEqual(len(self.client.get('/api/stats/desk').json()['modules']), len(desk.MODULES))
 
+    def test_last_ai_run(self):
+        self.assertIsNone(desk.last_ai_run())
+        AIUsageLog.objects.create(feature='ai_report', provider='claude_browser', status='error')
+        row = AIUsageLog.objects.create(feature='ai_report', provider='fallback', status='ok')
+        self.assertEqual(desk.last_ai_run(), {'id': row.id, 'feature': 'ai_report', 'ok': True, 'fallback': True})
+
     def test_failed_ai_insight_is_an_error_and_is_not_repeated(self):
         self.client.force_login(get_user_model().objects.create_user('u', password='x'))
         QueryLog.objects.create(domain='ads.test', client_ip='10.0.0.5', status='blocked_list')

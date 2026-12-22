@@ -4,6 +4,7 @@ import Layout from '../components/Layout'
 import LiveDevices from '../components/LiveDevices'
 import { Plus, Wifi, ExternalLink, Ban, ShieldOff, Shield } from 'lucide-react'
 import { useAlert } from '../components/Toast'
+import useLiveDevices from '../hooks/useLiveDevices'
 
 function getCsrf() {
   return document.cookie.split(';').find(c => c.trim().startsWith('csrftoken='))?.split('=')[1] || ''
@@ -11,6 +12,7 @@ function getCsrf() {
 
 export default function Clients({ user, clients: initial = [] }) {
   const { alert, confirm } = useAlert()
+  const devices = useLiveDevices()
   const [clients, setClients] = useState(initial)
   const [form, setForm] = useState({ ip: '', name: '', group: '', comment: '' })
   const [showAdd, setShowAdd] = useState(false)
@@ -122,7 +124,7 @@ export default function Clients({ user, clients: initial = [] }) {
         )}
       </div>
 
-      <LiveDevices onName={isAdmin ? nameDevice : undefined} />
+      <LiveDevices {...devices} onName={isAdmin ? nameDevice : undefined} />
 
       {showAdd && (
         <div className="card mb-4 animate-fade-in">

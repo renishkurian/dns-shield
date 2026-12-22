@@ -24,6 +24,8 @@ const MODULES = [
 const HALF = MODULES.length / 2
 const POLL_MS = 15_000
 const PULSE_MS = 1100
+const EVENT_MS = 4000 // device and AI events stay on screen longer than lookups
+const MAX_WAITING = 6
 
 const STATES = {
   ok:   { bars: 4, color: 'bg-emerald-500', label: 'Working' },
@@ -106,7 +108,7 @@ function Hub({ pulse, shieldActive }) {
     const mid = (x0 + x1) / 2
     return `M${x0},${y} C${mid},${y} ${mid},${cy} ${x1},${cy}`
   }
-  const hot = pulse ? MODULES.findIndex(m => m.id === pulse.module) : -1
+  const hot = pulse ? pulse.modules.map(id => MODULES.findIndex(m => m.id === id)) : []
 
   return (
     <div ref={ref} className="relative min-w-0">
@@ -131,12 +133,12 @@ function Hub({ pulse, shieldActive }) {
             )
           })}
           {MODULES.map((m, i) => <path key={m.id} d={wire(i)} fill="none" className="stroke-slate-700" />)}
-          {hot >= 0 && (
-            <g key={pulse.key}>
-              <path d={wire(hot)} fill="none" stroke="rgb(var(--brand-500))" strokeWidth="2" />
-              <circle r="4" fill="rgb(var(--brand-400))" className="desk-dot" style={{ offsetPath: `path('${wire(hot)}')` }} />
+          {hot.map(n => (
+            <g key={`${pulse.key}-${n}`}>
+              <path d={wire(n)} fill="none" stroke="rgb(var(--brand-500))" strokeWidth="2" />
+              <circle r="4" fill="rgb(var(--brand-400))" className="desk-dot" style={{ offsetPath: `path('${wire(n)}')` }} />
             </g>
-          )}
+          ))}
           <g className="desk-sweep" style={{ transformOrigin: `${cx}px ${cy}px` }}>
             <path d={`M${cx + r},${cy} A${r},${r} 0 0 1 ${cx + r * Math.cos(1.1)},${cy + r * Math.sin(1.1)}`}
               fill="none" stroke="rgb(var(--brand-500))" strokeWidth="3" strokeLinecap="round" />
@@ -153,11 +155,22 @@ function Hub({ pulse, shieldActive }) {
 }
 Hub.propTypes = { pulse: PropTypes.object, shieldActive: PropTypes.bool }
 
-export default function CommandDesk({ latest, connected, shieldActive }) {
+export default function CommandDesk({ latest, live, connected, shieldActive }) {
   const [info, setInfo] = useState(null)
   const [failed, setFailed] = useState(false)
   const [pulse, setPulse] = useState(null)
-  const lastPulse = useRef(0)
+  const busyUntil = useRef(0)
+  const waiting = useRef([])
+  const online = useRef(null)
+  const lastAiRun = useRef(null)
+
+  const light = (modules, message, ms) => {
+    busyUntil.current = Date.now() + ms
+    setPulse({ key: Date.now(), modules, ...message })
+  }
+  const announce = (module, message) => {
+    waiting.current = [...waiting.current, { module, message }].slice(-MAX_WAITING)
+  }
 
   useEffect(() => {
     let stopped = false
@@ -167,6 +180,12 @@ export default function CommandDesk({ latest, connected, shieldActive }) {
         if (stopped) return
         setInfo(Object.fromEntries(d.modules.map(m => [m.id, m])))
         setFailed(false)
+        const run = d.last_ai_run
+        if (run && lastAiRun.current !== null && run.id > lastAiRun.current) {
+          const job = run.feature.replaceAll('_', ' ')
+          announce('ai', { text: run.ok ? `finished ${job}${run.fallback ? ' using the fallback' : ''}` : `could not finish ${job}` })
+        }
+        lastAiRun.current = run?.id ?? 0
       })
       .catch(() => { if (!stopped) { setInfo(null); setFailed(true) } })
     load()
@@ -174,18 +193,44 @@ export default function CommandDesk({ latest, connected, shieldActive }) {
     return () => { stopped = true; clearInterval(timer) }
   }, [])
 
-  // One wire lights up per real query, at most about one a second.
+  // A device that was not in the previous list has just connected.
   useEffect(() => {
-    if (!latest || Date.now() - lastPulse.current < PULSE_MS) return
-    lastPulse.current = Date.now()
-    setPulse({ key: lastPulse.current, module: moduleFor(latest), query: latest })
+    if (!live?.available) return
+    const before = online.current
+    online.current = new Set(live.devices.map(d => d.ip))
+    if (!before) return
+    live.devices.filter(d => !before.has(d.ip)).forEach(d => {
+      const label = d.name ? `${d.name} connected` : `${d.ip} connected`
+      announce('devices', { text: d.is_new ? `new device · ${label}` : label })
+    })
+  }, [live])
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!waiting.current.length || Date.now() < busyUntil.current) return
+      const { module, message } = waiting.current.shift()
+      light([module], message, EVENT_MS)
+    }, 300)
+    return () => clearInterval(timer)
+  }, [])
+
+  // Real lookups, at most about one a second. Events above go first.
+  useEffect(() => {
+    if (!latest || waiting.current.length || Date.now() < busyUntil.current) return
+    const device = live?.devices?.find(d => d.ip === latest.client_ip)
+    const modules = [moduleFor(latest)]
+    if (device?.private_dns) modules.push('private_dns')
+    light(modules, {
+      device: device?.name || latest.client_ip,
+      text: `${latest.status?.startsWith('blocked') ? 'blocked' : 'answered'} ${latest.domain}`,
+    }, PULSE_MS)
   }, [latest])
 
   const inUse = info ? MODULES.filter(m => info[m.id] && info[m.id].state !== 'off') : []
   const working = inUse.filter(m => info[m.id].state !== 'down').length
   const troubled = inUse.some(m => info[m.id].state === 'down')
-  const hot = pulse && MODULES.find(m => m.id === pulse.module)
-  const card = m => <ModuleCard key={m.id} module={m} info={info?.[m.id]} active={hot?.id === m.id} />
+  const hot = pulse && MODULES.find(m => m.id === pulse.modules[0])
+  const card = m => <ModuleCard key={m.id} module={m} info={info?.[m.id]} active={Boolean(pulse?.modules.includes(m.id))} />
 
   return (
     <section className="card mb-6 !p-4 md:!p-6" aria-label="Command desk">
@@ -211,12 +256,12 @@ export default function CommandDesk({ latest, connected, shieldActive }) {
         <span className="font-bold text-white">SHIELD</span>
         {hot ? (
           <>
-            {' · '}<span className="text-brand-400">{hot.name}</span>
-            {' · '}{pulse.query.status?.startsWith('blocked') ? 'blocked' : 'answered'} {pulse.query.domain}
+            {' · '}{pulse.device && <><span className="text-slate-200">{pulse.device}</span> → </>}
+            <span className="text-brand-400">{hot.name}</span> · {pulse.text}
           </>
         ) : connected ? ' · waiting for the next lookup' : ' · live feed is reconnecting'}
       </p>
     </section>
   )
 }
-CommandDesk.propTypes = { latest: PropTypes.object, connected: PropTypes.bool, shieldActive: PropTypes.bool }
+CommandDesk.propTypes = { latest: PropTypes.object, live: PropTypes.object, connected: PropTypes.bool, shieldActive: PropTypes.bool }

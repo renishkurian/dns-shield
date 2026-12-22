@@ -358,8 +358,8 @@ class StatsDeskView(APIView):
 
     @_cached_stats(ttl=5)
     def get(self, request):
-        from dns.desk import modules
-        return Response({'modules': modules()})
+        from dns.desk import last_ai_run, modules
+        return Response({'modules': modules(), 'last_ai_run': last_ai_run()})
 
 
 class StatsAIThreatInsightView(APIView):
@@ -2878,6 +2878,13 @@ class LiveClientsView(APIView):
             return Response({'available': False, 'devices': []})
         live = data['clients']
         known = {c.ip: c for c in Client.objects.filter(ip__in=[d['ip'] for d in live])}
+        cutoff = dj_timezone.now() - timedelta(seconds=presence.NEW_DEVICE_WINDOW)
+
+        def is_new(ip, client):
+            if client and client.last_seen and client.last_seen < cutoff:
+                return False
+            return not QueryLog.objects.filter(client_ip=ip, timestamp__lt=cutoff).exists()
+
         devices = []
         for d in live:
             c = known.get(d['ip'])
@@ -2886,6 +2893,7 @@ class LiveClientsView(APIView):
                 'client_id': c.id if c else None,
                 'name': (c.nickname or c.name or c.hostname) if c else '',
                 'device_type': c.device_type if c else '',
+                'is_new': is_new(d['ip'], c),
             })
         return Response({
             'available': True,

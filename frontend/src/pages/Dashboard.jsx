@@ -6,6 +6,7 @@ import CommandDesk from '../components/CommandDesk'
 import DoughnutChart from '../components/DoughnutChart'
 import LiveDevices from '../components/LiveDevices'
 import TrafficChart from '../components/TrafficChart'
+import useLiveDevices from '../hooks/useLiveDevices'
 import { Link } from '@inertiajs/react'
 
 // ─── Stat card ───────────────────────────────────────────────────────────────
@@ -286,6 +287,7 @@ export default function Dashboard({ user, summary: initialSummary, hourly: initi
   const [liveEntries, setLiveEntries] = useState([])
   const [queryTypes, setQueryTypes] = useState([])
   const [upstreamStats, setUpstreamStats] = useState([])
+  const devices = useLiveDevices()
   const [wsConnected, setWsConnected] = useState(false)
   
   // Phase 26 State
@@ -391,7 +393,7 @@ export default function Dashboard({ user, summary: initialSummary, hourly: initi
         </div>
       )}
 
-      <CommandDesk latest={liveEntries[0]} connected={wsConnected} shieldActive={systemStatus?.shield_active !== false} />
+      <CommandDesk latest={liveEntries[0]} live={devices.live} connected={wsConnected} shieldActive={systemStatus?.shield_active !== false} />
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
         <StatCard label="Lookups" value={stats.summary?.queries?.toLocaleString()} sub={`Range: ${range}`} icon={Activity} />
@@ -445,7 +447,7 @@ export default function Dashboard({ user, summary: initialSummary, hourly: initi
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
-        <LiveDevices limit={8} />
+        <LiveDevices {...devices} limit={8} />
         <div className="card min-w-0">
           <h3 className="flex items-center gap-2 mb-4 font-semibold text-white text-sm">
             <span className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-emerald-400' : 'bg-slate-600'}`} />
