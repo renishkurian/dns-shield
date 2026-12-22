@@ -570,10 +570,15 @@ class QueryLogExportView(APIView):
         output = io.StringIO()
         writer = csv.DictWriter(output, fieldnames=[
             'timestamp', 'domain', 'client_ip', 'status',
-            'matched_rule', 'response_time_ms', 'resolved_ip', 'query_type'
+            'matched_rule', 'response_time_ms', 'resolved_ip', 'query_type',
+            'category', 'score',
         ])
         writer.writeheader()
+        from dns.domain_category import lookup
+        qs = list(qs)
+        known = lookup({entry.domain for entry in qs})
         for entry in qs:
+            info = known.get(entry.domain, {})
             writer.writerow({
                 'timestamp': entry.timestamp.isoformat(),
                 'domain': entry.domain,
@@ -583,10 +588,67 @@ class QueryLogExportView(APIView):
                 'response_time_ms': entry.response_time_ms,
                 'resolved_ip': entry.resolved_ip or '',
                 'query_type': entry.query_type,
+                'category': info.get('category') or '',
+                'score': '' if info.get('score') is None else info['score'],
             })
         response = HttpResponse(output.getvalue(), content_type='text/csv')
         response['Content-Disposition'] = 'attachment; filename="dns_queries.csv"'
         return response
+
+
+def _posted_domains(request) -> list[str]:
+    domains = request.data.get('domains') if isinstance(request.data, dict) else None
+    if not isinstance(domains, list):
+        return []
+    return [d for d in domains if isinstance(d, str) and 0 < len(d) <= 255][:200]
+
+
+class QueryCategoryView(APIView):
+    """Known website category + safety score for the names on screen. Never calls AI."""
+
+    def post(self, request):
+        from dns.domain_category import lookup
+        return Response({'items': lookup(_posted_domains(request))})
+
+
+class QueryCategoryIdentifyView(APIView):
+    """Ask AI for the category + score of names that miss one. One batch per request."""
+    permission_classes = [IsAdminRole]
+    LOCK_KEY = 'query_category_identify'
+
+    def post(self, request):
+        from django.core.cache import cache
+        from dns.ai_service import get_ai_config
+        from dns.domain_category import BATCH_SIZE, classify, is_public_domain, lookup
+        from dns.domain_trust import dedupe_domains
+
+        domains = _posted_domains(request)
+        known = lookup(dedupe_domains(domains))
+        todo = [
+            d for d in dedupe_domains(domains)
+            if is_public_domain(d)
+            and (not known.get(d, {}).get('category') or known[d]['score'] is None)
+        ]
+        identified = 0
+        if todo:
+            enabled, provider, _, _ = get_ai_config()
+            if not enabled or not provider:
+                return Response(
+                    {'error': 'Turn on Smart AI in Settings and choose a provider first.'}, status=400)
+            if not cache.add(self.LOCK_KEY, '1', timeout=300):
+                return Response({'error': 'Already identifying websites. Try again shortly.'}, status=409)
+            try:
+                items, _ = classify(todo[:BATCH_SIZE], user=request.user, feature='query_category')
+                identified = len(items)
+            except Exception as exc:
+                return Response({'error': f'AI could not identify these websites: {exc}'}, status=503)
+            finally:
+                cache.delete(self.LOCK_KEY)
+        return Response({
+            'items': lookup(domains),
+            'identified': identified,
+            'remaining': len(todo) - identified,
+        })
 
 
 class AIRunProfilerView(APIView):
@@ -1341,11 +1403,6 @@ class AIReportView(APIView):
     MAX_DOMAINS = 120
     BATCH_SIZE = 40
     BATCH_PAUSE_SEC = 45
-    CATEGORIES = (
-        'movies', 'streaming', 'news', 'adult', 'ads', 'shopping', 'social',
-        'gaming', 'tech', 'cdn', 'mail', 'education', 'finance', 'search',
-        'cloud', 'iot', 'other',
-    )
 
     def post(self, request):
         stream = bool(request.data.get('stream'))
@@ -1410,7 +1467,7 @@ class AIReportView(APIView):
 
     def _execute_report(self, request, on_status=None):
         from dns.domain_trust import dedupe_domains, normalize_domain
-        from dns.ai_service import ask_ai
+        from dns.domain_category import CATEGORIES, classify
         from django.db.models import F
 
         def emit(msg):
@@ -1550,36 +1607,9 @@ class AIReportView(APIView):
                 batch = unknown[i:i + self.BATCH_SIZE]
                 try:
                     emit(f'Classifying with AI — batch {bi + 1}/{len(batches)} ({len(batch)} domains)…')
-                    batch_items, batch_summary = self._categorize_batch(ask_ai, batch, request.user)
-                    for raw_item in batch_items:
-                        d = normalize_domain(raw_item.get('domain') or '')
-                        if not d:
-                            continue
-                        cat = (raw_item.get('category') or 'other').strip().lower()
-                        if cat not in self.CATEGORIES:
-                            cat = 'other'
-                        site_name = (raw_item.get('site_name') or d).strip() or d
-                        url = (raw_item.get('url') or f'https://{d}').strip() or f'https://{d}'
-                        confidence = (raw_item.get('confidence') or 'medium').strip().lower() or 'medium'
-                        items.append({
-                            'domain': d,
-                            'url': url,
-                            'site_name': site_name,
-                            'category': cat,
-                            'confidence': confidence,
-                            'source': 'ai',
-                        })
-                        DomainCategory.objects.update_or_create(
-                            domain=d,
-                            defaults={
-                                'category': cat,
-                                'site_name': site_name[:255],
-                                'url': url[:512],
-                                'confidence': confidence[:16],
-                                'source': 'ai',
-                            },
-                        )
-                        ai_new += 1
+                    batch_items, batch_summary = classify(batch, user=request.user)
+                    items.extend(batch_items)
+                    ai_new += len(batch_items)
                     if batch_summary:
                         summary_bits.append(batch_summary)
                     emit(f'Batch {bi + 1}/{len(batches)} done — {ai_new} newly classified')
@@ -1604,7 +1634,7 @@ class AIReportView(APIView):
             item['url'] = item.get('url') or f'https://{d}'
             item['site_name'] = item.get('site_name') or d
             cat = (item.get('category') or 'other').strip().lower()
-            if cat not in self.CATEGORIES:
+            if cat not in CATEGORIES:
                 cat = 'other'
             item['category'] = cat
             item['hits'] = hit_map.get(d, 0)
@@ -1703,38 +1733,6 @@ class AIReportView(APIView):
             return dt
         except Exception:
             return None
-
-    def _categorize_batch(self, ask_ai, domains, user):
-        cats = ', '.join(self.CATEGORIES)
-        system_prompt = (
-            'You are a web content classifier for DNS browsing reports. '
-            'For each DNS domain, reverse it to the most likely website URL and site name, '
-            'then tag it with exactly one content category. '
-            f'Allowed categories: {cats}. '
-            'Use ads for ad/tracker/analytics domains, cdn for CDNs, cloud for cloud APIs, '
-            'adult for pornography, movies for film sites, streaming for video platforms, '
-            'shopping for e-commerce, news for news/media, social for social networks. '
-            'Return ONLY raw JSON (no markdown) with keys: '
-            "summary (short sentence), items (array of objects with "
-            "domain, url, site_name, category, confidence as high|medium|low)."
-        )
-        lines = [f'{i+1}. {d}' for i, d in enumerate(domains)]
-        user_prompt = (
-            f'Classify these {len(domains)} unique DNS domains from a home network query log:\n'
-            + '\n'.join(lines)
-        )
-        data = ask_ai(
-            system_prompt,
-            user_prompt,
-            user=user,
-            feature='ai_report',
-            query=f'{len(domains)} domains',
-            json_kind=dict,
-        )
-        items = data.get('items')
-        if not isinstance(items, list):
-            raise ValueError('AI response missing items array')
-        return items, (data.get('summary') or '').strip()
 
 
 class AIReportCacheListView(APIView):

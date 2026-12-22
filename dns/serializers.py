@@ -365,7 +365,7 @@ class DomainCategorySerializer(serializers.ModelSerializer):
     class Meta:
         model = DomainCategory
         fields = [
-            'id', 'domain', 'category', 'site_name', 'url',
+            'id', 'domain', 'category', 'score', 'site_name', 'url',
             'confidence', 'source', 'hit_count', 'updated_at', 'created_at',
         ]
         read_only_fields = ['updated_at', 'created_at', 'hit_count']

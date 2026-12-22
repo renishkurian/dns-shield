@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import PropTypes from 'prop-types'
+import CategoryBadge from '../components/CategoryBadge'
 import Layout from '../components/Layout'
 import { useAlert } from '../components/Toast'
 import useLiveDevices from '../hooks/useLiveDevices'
@@ -45,7 +46,32 @@ function getCsrf() {
   return document.cookie.split(';').find(c => c.trim().startsWith('csrftoken='))?.split('=')[1] || ''
 }
 
-function QueryInspector({ entry, onClose }) {
+// Safety score 0-100, higher is safer. Same cut-offs as the domain detail page.
+function scoreClass(score) {
+  if (score >= 70) return 'text-emerald-400'
+  return score <= 30 ? 'text-rose-400' : 'text-amber-400'
+}
+
+function CategoryCell({ info }) {
+  if (!info) return <span className="text-slate-600">—</span>
+  return (
+    <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+      {info.category && (
+        <span title={`From ${info.matched}${info.confidence ? ` · ${info.confidence} confidence` : ''}`}>
+          <CategoryBadge name={info.category} />
+        </span>
+      )}
+      {info.score != null && (
+        <span className={`font-mono font-semibold ${scoreClass(info.score)}`} title="Safety score out of 100. Higher is safer.">
+          {info.score}
+        </span>
+      )}
+    </span>
+  )
+}
+CategoryCell.propTypes = { info: PropTypes.object }
+
+function QueryInspector({ entry, info, onClose }) {
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState(null)
   const [aiExplanation, setAiExplanation] = useState(null)
@@ -139,6 +165,10 @@ function QueryInspector({ entry, onClose }) {
             <span className={STATUS_LABELS[entry.status]?.cls || 'badge-gray'}>{entry.status}</span>
           </div>
           <div className="flex justify-between">
+            <span className="text-slate-500">Category / Score</span>
+            <CategoryCell info={info} />
+          </div>
+          <div className="flex justify-between">
             <span className="text-slate-500">Resolved By</span>
             <span className="text-slate-300 font-medium flex items-center gap-1">
                {entry.resolved_by === 'Cache' ? <Database size={10} /> : <ArrowRight size={10} />}
@@ -227,7 +257,7 @@ function QueryInspector({ entry, onClose }) {
     </div>
   )
 }
-QueryInspector.propTypes = { entry: PropTypes.object, onClose: PropTypes.func }
+QueryInspector.propTypes = { entry: PropTypes.object, info: PropTypes.object, onClose: PropTypes.func }
 
 function getQueryParam(name) {
   try {
@@ -359,6 +389,8 @@ export default function QueryLog({ user, initialQueries = [] }) {
   const [total, setTotal] = useState(initialQueries.length)
   const [totalPages, setTotalPages] = useState(1)
   const [contextMenu, setContextMenu] = useState(null)
+  const [siteInfo, setSiteInfo] = useState({})  // domain → { category, score, … }, or null when unknown
+  const [identifying, setIdentifying] = useState(false)
   const { live, failed: liveFailed } = useLiveDevices()
   const wsRef = useRef(null)
   const pausedRef = useRef(false)
@@ -556,6 +588,58 @@ export default function QueryLog({ user, initialQueries = [] }) {
     return () => wsRef.current?.close()
   }, [pageSize])
 
+  // Look up saved categories for names not asked about yet, including live rows.
+  useEffect(() => {
+    const missing = [...new Set(entries.map(e => e.domain))].filter(d => d && !(d in siteInfo))
+    if (!missing.length) return undefined
+    const t = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/queries/categories', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
+          body: JSON.stringify({ domains: missing }),
+        })
+        if (!res.ok) return
+        const { items } = await res.json()
+        setSiteInfo(prev => ({ ...Object.fromEntries(missing.map(d => [d, null])), ...prev, ...items }))
+      } catch (e) {
+        console.error(e)
+      }
+    }, 300)
+    return () => clearTimeout(t)
+  }, [entries, siteInfo])
+
+  const identifySites = async () => {
+    const domains = [...new Set(entries.map(e => e.domain))]
+      .filter(d => d && (!siteInfo[d]?.category || siteInfo[d].score == null))
+    if (!domains.length) {
+      addToast('Every website on this page already has a category and score.', 'success')
+      return
+    }
+    setIdentifying(true)
+    try {
+      const res = await fetch('/api/queries/categories/identify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
+        body: JSON.stringify({ domains }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok) {
+        setSiteInfo(prev => ({ ...prev, ...data.items }))
+        addToast(
+          `Identified ${data.identified} website${data.identified === 1 ? '' : 's'}.${data.remaining ? ` ${data.remaining} left, click again to continue.` : ''}`,
+          'success',
+        )
+      } else {
+        await alert(data.error || data.detail || 'Could not identify these websites.', 'error')
+      }
+    } catch {
+      await alert('Could not reach DNS Shield.', 'error')
+    } finally {
+      setIdentifying(false)
+    }
+  }
+
   const goToPage = (p) => {
     const next = Math.min(Math.max(p, 1), totalPages)
     loadPage(next, filters)
@@ -663,6 +747,16 @@ export default function QueryLog({ user, initialQueries = [] }) {
           <button className="btn-ghost text-xs" disabled={loading} onClick={applySearch}>
             <Search size={14} /> {loading ? 'Searching…' : 'Search'}
           </button>
+          {user?.role === 'admin' && (
+            <button
+              onClick={identifySites}
+              disabled={identifying || !entries.length}
+              className="btn-ghost text-xs disabled:opacity-40"
+              title="Use AI to find the category and safety score of websites on this page"
+            >
+              <Sparkles size={14} className={identifying ? 'animate-pulse' : ''} /> {identifying ? 'Identifying…' : 'Identify'}
+            </button>
+          )}
           <button onClick={() => setPaused(p => !p)} className={paused ? 'btn-success' : 'btn-ghost'}>
             {paused ? <Play size={14} /> : <Pause size={14} />}
             {paused ? 'Resume' : 'Pause'}
@@ -740,6 +834,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
                 <tr className="text-slate-400 font-medium">
                   <th className="text-left px-4 py-3">Time</th>
                   <th className="text-left px-4 py-3">Domain</th>
+                  <th className="text-left px-4 py-3">Category / Score</th>
                   <th className="text-left px-4 py-3 hidden sm:table-cell">Type</th>
                   <th className="text-left px-4 py-3 hidden sm:table-cell">Client</th>
                   <th className="text-left px-4 py-3">Status</th>
@@ -778,6 +873,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
                           {e.domain}
                         </span>
                       </td>
+                      <td className="px-4 py-2"><CategoryCell info={siteInfo[e.domain]} /></td>
                       <td className="px-4 py-2 text-slate-500 hidden sm:table-cell">{e.query_type}</td>
                       <td className="px-4 py-2 text-slate-400 font-mono hidden sm:table-cell">{e.client_ip}</td>
                       <td className="px-4 py-2">
@@ -875,6 +971,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
           <div className="hidden md:block">
             <QueryInspector
               entry={selectedEntry}
+              info={siteInfo[selectedEntry.domain]}
               onClose={() => setSelectedEntry(null)}
             />
           </div>
@@ -893,6 +990,7 @@ export default function QueryLog({ user, initialQueries = [] }) {
           >
             <QueryInspector
               entry={selectedEntry}
+              info={siteInfo[selectedEntry.domain]}
               onClose={() => setSelectedEntry(null)}
             />
           </div>

@@ -23,6 +23,8 @@ urlpatterns = [
 
     # Query Log
     path('queries', views.QueryLogListView.as_view()),
+    path('queries/categories', views.QueryCategoryView.as_view()),
+    path('queries/categories/identify', views.QueryCategoryIdentifyView.as_view()),
     path('queries/export', views.QueryLogExportView.as_view()),
 
     # Blocks — domains

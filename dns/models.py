@@ -250,6 +250,8 @@ class DomainCategory(models.Model):
     site_name = models.CharField(max_length=255, blank=True)
     url = models.CharField(max_length=512, blank=True)
     confidence = models.CharField(max_length=16, blank=True, default='medium')
+    # 0-100, higher = safer. Empty for rows saved before scores existed.
+    score = models.PositiveSmallIntegerField(null=True, blank=True)
     source = models.CharField(max_length=40, blank=True, default='ai')
     hit_count = models.PositiveIntegerField(default=0)
     updated_at = models.DateTimeField(auto_now=True)
