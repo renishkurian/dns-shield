@@ -3,6 +3,7 @@ import PropTypes from 'prop-types'
 import Layout from '../components/Layout'
 import { Activity, Shield, Clock, Percent, TrendingUp, PieChart, ShieldCheck, ShieldAlert, ArrowRight, X } from 'lucide-react'
 import DoughnutChart from '../components/DoughnutChart'
+import LiveDevices from '../components/LiveDevices'
 import { Link } from '@inertiajs/react'
 
 // ─── Stat card ───────────────────────────────────────────────────────────────
@@ -494,6 +495,8 @@ export default function Dashboard({ user, summary: initialSummary, hourly: initi
           color="green"
         />
       </div>
+
+      <LiveDevices limit={6} />
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
         <div className="lg:col-span-2 card flex flex-col">

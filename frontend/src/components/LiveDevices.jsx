@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import PropTypes from 'prop-types'
+import { Link } from '@inertiajs/react'
 import { Lock, Wifi } from 'lucide-react'
 
 const REFRESH_MS = 10000
@@ -11,7 +12,7 @@ function ago(epochSeconds) {
   return `${Math.floor(s / 60)}m ago`
 }
 
-export default function LiveDevices({ onName }) {
+export default function LiveDevices({ onName, limit }) {
   const [live, setLive] = useState(null)
   const [failed, setFailed] = useState(false)
 
@@ -39,6 +40,7 @@ export default function LiveDevices({ onName }) {
   }, [])
 
   const devices = live?.devices || []
+  const shown = limit ? devices.slice(0, limit) : devices
   const minutes = Math.round((live?.window_seconds || 300) / 60)
   const unavailable = failed || (live && !live.available)
 
@@ -48,6 +50,9 @@ export default function LiveDevices({ onName }) {
         <div className={`w-2 h-2 rounded-full ${unavailable ? 'bg-slate-600' : 'bg-emerald-400 animate-pulse'}`} />
         <h3 className="font-semibold text-white text-sm">Connected now</h3>
         {live?.available && !failed && <span className="text-xs text-slate-500">{devices.length}</span>}
+        {limit && (
+          <Link href="/clients" className="ml-auto text-xs text-brand-400 hover:text-brand-300">All clients</Link>
+        )}
       </div>
       <p className="text-xs text-slate-500 mb-3">
         Devices that looked something up in the last {minutes} minutes. Sleeping devices may not appear.
@@ -61,7 +66,7 @@ export default function LiveDevices({ onName }) {
 
       {!unavailable && devices.length > 0 && (
         <ul className="divide-y divide-slate-700/40">
-          {devices.map(d => (
+          {shown.map(d => (
             <li key={d.ip} className="py-2 flex flex-wrap items-center gap-x-4 gap-y-1">
               <div className="min-w-0 flex-1">
                 {d.client_id
@@ -81,10 +86,14 @@ export default function LiveDevices({ onName }) {
           ))}
         </ul>
       )}
+      {!unavailable && shown.length < devices.length && (
+        <p className="text-xs text-slate-500 pt-2">and {devices.length - shown.length} more</p>
+      )}
     </div>
   )
 }
 
 LiveDevices.propTypes = {
   onName: PropTypes.func,
+  limit: PropTypes.number,
 }
