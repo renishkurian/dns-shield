@@ -98,13 +98,6 @@ urlpatterns = [
     path('blocks/apps/categories/<int:pk>', views.AppCategoryDetailView.as_view()),
     path('blocks/apps/controls', views.AppControlView.as_view()),
 
-    # VPN (Wireguard)
-    path('vpn/server', views.VPNServerView.as_view()),
-    path('vpn/peers', views.VPNPeerView.as_view()),
-    path('vpn/peers/<int:pk>', views.VPNPeerDetailView.as_view()),
-    path('vpn/peers/<int:pk>/config', views.VPNConfigView.as_view()),
-    path('vpn/sync', views.VPNSyncView.as_view()),
-    path('vpn/status', views.VPNStatusView.as_view()),
 
     # AI Integration
     path('ai/explain', views.AIExplainView.as_view()),

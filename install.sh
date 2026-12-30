@@ -74,7 +74,7 @@ chown -R www-data:www-data "$APP_DIR"
 chmod 775 "$APP_DIR/logs"
 chmod 664 "$APP_DIR/logs"/*.log 2>/dev/null || true
 
-# ─── Sudoers (iptables, unbound, wireguard, Tor enable/disable/torrc, etc.) ───
+# ─── Sudoers (iptables, unbound, Tor enable/disable/torrc, etc.) ───
 echo "[6/8] Configuring sudoers..."
 cp "$APP_DIR/sudoers.d/dns-shield" /etc/sudoers.d/dns-shield
 chmod 440 /etc/sudoers.d/dns-shield

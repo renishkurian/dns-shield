@@ -24,7 +24,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from dns.models import (
-    QueryLog, SafeSearch, SystemSetting, Client, VPNServer, VPNPeer,
+    QueryLog, SafeSearch, SystemSetting, Client,
     ScheduledRule, AlertConfig, SystemEvent, AIUsageLog, DomainTrust,
     AIReportCache, DomainCategory, LocalDnsRecord, LocalCnameRecord,
     LogExcludedDomain,
@@ -34,7 +34,7 @@ from dns.serializers import (
     LoginSerializer, QueryLogSerializer, BlockedDomainSerializer,
     PatternSerializer, AllowedDomainSerializer, AdlistSerializer,
     SafeSearchSerializer, SystemSettingSerializer, ClientSerializer, UserSerializer,
-    BlockGroupSerializer, VPNServerSerializer, VPNPeerSerializer,
+    BlockGroupSerializer,
     AppCategorySerializer, AppControlSerializer,
     ScheduledRuleSerializer, AlertConfigSerializer, SystemEventSerializer,
     AIUsageLogSerializer, DomainTrustSerializer,
@@ -2553,91 +2553,6 @@ class SystemBackupView(APIView):
             return Response({'error': str(exc)}, status=400)
         except Exception as exc:
             return Response({'error': str(exc)}, status=400)
-
-
-# ─── VPN ──────────────────────────────────────────────────────────────────────
-
-class VPNServerView(APIView):
-    permission_classes = [IsAdminRole]
-
-    def get(self, request):
-        server = VPNServer.objects.all().first()
-        if not server:
-            return Response({'error': 'No VPN server configured'}, status=404)
-        return Response(VPNServerSerializer(server).data)
-
-    def post(self, request):
-        from dns.vpn_manager import gen_keypair
-        priv, pub = gen_keypair()
-        obj, _ = VPNServer.objects.update_or_create(
-            name=request.data.get('name', 'wg0'),
-            defaults={
-                'private_key': priv,
-                'public_key': pub,
-                'listen_port': request.data.get('listen_port', 51820),
-                'address': request.data.get('address', '10.0.0.1/24'),
-            }
-        )
-        return Response(VPNServerSerializer(obj).data)
-
-
-class VPNPeerView(APIView):
-    permission_classes = [IsAdminRole]
-
-    def get(self, request):
-        return Response(VPNPeerSerializer(VPNPeer.objects.all(), many=True).data)
-
-    def post(self, request):
-        from dns.vpn_manager import gen_keypair
-        priv, pub = gen_keypair()
-        ser = VPNPeerSerializer(data=request.data)
-        if ser.is_valid():
-            obj = ser.save(private_key=priv, public_key=pub)
-            return Response(VPNPeerSerializer(obj).data, status=201)
-        return Response(ser.errors, status=400)
-
-
-class VPNPeerDetailView(APIView):
-    permission_classes = [IsAdminRole]
-
-    def delete(self, request, pk):
-        try:
-            VPNPeer.objects.get(pk=pk).delete()
-            return Response(status=204)
-        except VPNPeer.DoesNotExist:
-            return Response({'error': 'Not found'}, status=404)
-
-
-class VPNConfigView(APIView):
-    permission_classes = [IsAdminRole]
-
-    def get(self, request, pk):
-        from dns.vpn_manager import generate_peer_config
-        try:
-            peer = VPNPeer.objects.get(pk=pk)
-            server = VPNServer.objects.all().first()
-            config = generate_peer_config(server, peer)
-            return Response({'config': config})
-        except Exception as e:
-            return Response({'error': str(e)}, status=400)
-
-
-class VPNSyncView(APIView):
-    permission_classes = [IsAdminRole]
-
-    def post(self, request):
-        from dns.vpn_manager import sync_config
-        ok, msg = sync_config()
-        return Response({'ok': ok, 'message': msg})
-
-
-class VPNStatusView(APIView):
-    permission_classes = [IsAdminRole]
-
-    def get(self, request):
-        from dns.vpn_manager import get_status
-        status_data = get_status()
-        return Response(status_data)
 
 
 class UnboundDetectView(APIView):

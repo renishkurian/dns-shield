@@ -76,7 +76,6 @@ const adminGroup = {
   items: [
     { label: 'Users', href: '/users', icon: Users },
     { label: 'Block Groups', href: '/blocks/groups', icon: User },
-    { label: 'VPN (Wireguard)', href: '/vpn', icon: Shield },
   ]
 }
 

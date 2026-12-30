@@ -208,17 +208,6 @@ def _block_groups_props(request):
     return {'groups': BlockGroupSerializer(BlockGroup.objects.all(), many=True).data}
 
 
-def _vpn_props(request):
-    from dns.models import VPNServer, VPNPeer
-    from dns.serializers import VPNServerSerializer, VPNPeerSerializer
-    server = VPNServer.objects.all().first()
-    peers = VPNPeer.objects.all()
-    return {
-        'server': VPNServerSerializer(server).data if server else None,
-        'peers': VPNPeerSerializer(peers, many=True).data,
-    }
-
-
 def _app_firewall_props(request):
     from blocks.models import AppCategory, AppControl, BlockGroup
     from dns.serializers import AppCategorySerializer, AppControlSerializer, BlockGroupSerializer
@@ -320,7 +309,6 @@ profile_view = inertia_page('Profile')(lambda r: None)
 
 # v2.0 Pages
 block_groups_view = inertia_page('blocks/Groups', _block_groups_props, admin_only=True)(lambda r: None)
-vpn_view = inertia_page('VPN', _vpn_props, admin_only=True)(lambda r: None)
 app_firewall_view = inertia_page('blocks/AppFirewall', _app_firewall_props)(lambda r: None)
 network_map_view = inertia_page('NetworkMap', _network_map_props)(lambda r: None)
 

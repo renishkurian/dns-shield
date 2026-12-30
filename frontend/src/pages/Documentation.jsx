@@ -254,10 +254,9 @@ export default function Documentation({ user: currentUser }) {
               </ul>
             </Section>
 
-            <Section icon={Network} title="Network, VPN & DNS" color="green">
+            <Section icon={Network} title="Network & DNS" color="green">
               <FeatureGrid items={[
                 { icon: Network, title: 'Network Map', desc: 'ARP scan discovers devices. Assign groups visually. Identify vendor and hostname.' },
-                { icon: Shield, title: 'WireGuard VPN', desc: 'Full peer management, config downloads, QR codes. Remote devices use your DNS Shield.' },
                 { icon: Globe, title: 'DoH Setup Wizard', desc: 'Step-by-step DNS-over-HTTPS via Cloudflare Tunnel for secure mobile DNS.' },
                 { icon: Globe, title: 'Unbound Integration', desc: 'Auto-detect Unbound. It can resolve names itself or forward them encrypted to a provider you choose. Config: Settings → DNS Config.' },
                 { icon: HardDrive, title: 'Backup / Teleporter', desc: 'Export config as JSON, without secrets by default. Re-import on a new device. Config: Settings → Backup.' },
@@ -342,15 +341,7 @@ export default function Documentation({ user: currentUser }) {
                 ['PATCH',  '/api/blocks/groups/:id',       'Update group.'],
                 ['DELETE', '/api/blocks/groups/:id',       'Delete group.'],
               ]},
-              { title: 'VPN & Network', rows: [
-                ['GET',  '/api/vpn/server',         'WireGuard server config.'],
-                ['POST', '/api/vpn/server',         'Update server config.'],
-                ['GET',  '/api/vpn/peers',          'List VPN peers.'],
-                ['POST', '/api/vpn/peers',          'Create peer. Body: { name }.'],
-                ['GET',  '/api/vpn/peers/:id/config','Download peer .conf file.'],
-                ['DELETE','/api/vpn/peers/:id',     'Delete peer.'],
-                ['POST', '/api/vpn/sync',           'Sync WireGuard config to disk.'],
-                ['GET',  '/api/vpn/status',         'WireGuard interface status.'],
+              { title: 'Network', rows: [
                 ['GET',  '/api/network/scan',       'ARP scan. Returns device list with vendor, IP, hostname.'],
               ]},
               { title: 'Users', rows: [
