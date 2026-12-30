@@ -14,6 +14,7 @@ const PROVIDERS = [
   { value: 'gemini', label: 'Gemini (Google)', needsKey: true, modelHint: 'gemini-1.5-flash' },
   { value: 'openrouter', label: 'OpenRouter', needsKey: true, modelHint: 'openai/gpt-4o-mini' },
   { value: 'claude_browser', label: 'Claude Browser Wrapper', needsKey: false, modelHint: 'claude-sonnet-5' },
+  { value: 'omniroute', label: 'OmniRoute', needsKey: false, modelHint: '' },
 ]
 
 const AUTO_INTERVALS = [
@@ -47,6 +48,7 @@ export default function AI({ user: currentUser }) {
   const [fbKey, setFbKey] = useState('')
   const [fbHasKey, setFbHasKey] = useState(false)
   const [fbModel, setFbModel] = useState('')
+  const [autoCategories, setAutoCategories] = useState(false)
   const [autoEnabled, setAutoEnabled] = useState(false)
   const [autoQuarantine, setAutoQuarantine] = useState(true)
   const [autoInterval, setAutoInterval] = useState('24')
@@ -85,6 +87,7 @@ export default function AI({ user: currentUser }) {
         setFbUrl(data.ai_fallback_base_url || '')
         setFbHasKey(data.ai_fallback_has_key === 'true')
         setFbModel(data.ai_fallback_model || '')
+        setAutoCategories(data.ai_auto_categories === 'true')
         setAutoEnabled(data.ai_auto_enabled === 'true')
         // Default on when unset (matches backend / existing installs)
         setAutoQuarantine(data.ai_auto_quarantine_enabled !== 'false')
@@ -112,6 +115,7 @@ export default function AI({ user: currentUser }) {
           // The server never sends keys back, so only send one when it was retyped
           ...(apiKey.trim() ? { ai_api_key: apiKey.trim() } : {}),
           ...(fbKey.trim() ? { ai_fallback_api_key: fbKey.trim() } : {}),
+          ai_auto_categories: autoCategories ? 'true' : 'false',
           ai_auto_enabled: autoEnabled ? 'true' : 'false',
           ai_auto_quarantine_enabled: autoQuarantine ? 'true' : 'false',
           ai_auto_interval_hours: autoInterval,
@@ -342,6 +346,7 @@ export default function AI({ user: currentUser }) {
               </div>
             )}
 
+            {provider !== 'omniroute' && (
             <div>
               <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Model</label>
               <input
@@ -358,8 +363,12 @@ export default function AI({ user: currentUser }) {
                 {provider === 'gemini' && 'Default: gemini-1.5-flash'}
               </p>
             </div>
+            )}
 
             <div className="p-4 bg-slate-900/50 border border-slate-700/50 rounded-xl space-y-4">
+              {provider === 'omniroute' ? (
+                <span className="block text-sm font-semibold text-white">OmniRoute connection</span>
+              ) : (
               <label className="flex items-start gap-3 cursor-pointer">
                 <input
                   type="checkbox"
@@ -374,7 +383,8 @@ export default function AI({ user: currentUser }) {
                   </span>
                 </span>
               </label>
-              {fbEnabled && (
+              )}
+              {(fbEnabled || provider === 'omniroute') && (
                 <>
                   <div>
                     <label className="label" htmlFor="fb-url">Base URL</label>
@@ -398,6 +408,18 @@ export default function AI({ user: currentUser }) {
                 </>
               )}
             </div>
+
+            <label className="flex items-start gap-3 cursor-pointer p-4 bg-slate-900/50 border border-slate-700/50 rounded-xl">
+              <input type="checkbox" className="mt-1" checked={autoCategories}
+                onChange={e => setAutoCategories(e.target.checked)} />
+              <span>
+                <span className="block text-sm font-semibold text-white">Identify new websites automatically</span>
+                <span className="block text-xs text-slate-400 mt-0.5">
+                  Every 10 minutes, asks this AI for the category of up to 40 websites, most used first.
+                  Website names are sent to the AI service. Device names and addresses are not.
+                </span>
+              </span>
+            </label>
           </div>
 
           <div className="pt-6 border-t border-slate-700/50 flex items-center justify-between">

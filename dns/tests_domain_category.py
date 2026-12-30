@@ -94,6 +94,32 @@ class DomainCategoryTests(TestCase):
         week = self.client.get('/api/stats/categories?range=7d').json()
         self.assertEqual(week[1], {'category': 'none', 'count': 2, 'blocked': 1})
 
+    def test_automatic_identification(self):
+        from dns.domain_category import AUTO_PAUSE, identify_pending
+        cache.delete_many([AUTO_PAUSE, 'category_skip:quiet.com', 'category_skip:shop.co.uk', 'category_skip:me.github.io'])
+        self.addCleanup(cache.delete_many, [AUTO_PAUSE, 'category_skip:quiet.com'])
+        DomainCategory.objects.create(domain='known.com', category='news')
+        for domain, times in (('a.b.shop.co.uk', 3), ('x.me.github.io', 2), ('quiet.com', 1),
+                              ('www.known.com', 5), ('nas.local', 9)):
+            for _ in range(times):
+                QueryLog.objects.create(domain=domain, client_ip='10.0.0.5', status='allowed')
+        reply = {'items': [{'domain': 'shop.co.uk', 'category': 'shopping', 'score': 90},
+                           {'domain': 'me.github.io', 'category': 'tech', 'score': 70}]}
+        with mock.patch('dns.ai_service.ask_ai', return_value=reply) as ask:
+            self.assertEqual(identify_pending(), 0)   # off until switched on
+            ask.assert_not_called()
+            SystemSetting.objects.update_or_create(key='ai_auto_categories', defaults={'value': 'true'})
+            self.assertEqual(identify_pending(), 2)
+            self.assertTrue(ask.call_args.args[1].endswith('1. shop.co.uk\n2. me.github.io\n3. quiet.com'))
+            self.assertEqual(identify_pending(), 0)   # quiet.com got no answer: not asked again
+            self.assertEqual(ask.call_count, 1)
+        self.assertEqual(lookup(['a.b.shop.co.uk'])['a.b.shop.co.uk']['category'], 'shopping')
+        QueryLog.objects.create(domain='late.com', client_ip='10.0.0.5', status='allowed')
+        with mock.patch('dns.ai_service.ask_ai', side_effect=ValueError('down')) as ask:
+            self.assertRaises(ValueError, identify_pending)
+            self.assertEqual(identify_pending(), 0)   # waits before trying a failing AI again
+            self.assertEqual(ask.call_count, 1)
+
     def test_access(self):
         self.client.force_login(get_user_model().objects.create_user('viewer', password='x'))
         self.assertEqual(self.post('/api/queries/categories', ['tv.com']).json(), {'items': {}})

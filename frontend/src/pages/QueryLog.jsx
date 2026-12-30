@@ -4,6 +4,7 @@ import CategoryBadge, { CATEGORY_OPTIONS, categoryLabel } from '../components/Ca
 import Layout from '../components/Layout'
 import { useAlert } from '../components/Toast'
 import useLiveDevices from '../hooks/useLiveDevices'
+import writeClipboard from '../utils/copyText'
 import {
   Play, Pause, Download, Shield, Activity, 
   CheckCircle, Search, Trash, 
@@ -446,10 +447,9 @@ export default function QueryLog({ user, initialQueries = [] }) {
   }
 
   const copyText = async (text, label) => {
-    try {
-      await navigator.clipboard.writeText(text)
+    if (await writeClipboard(text)) {
       await alert(`${label} copied to clipboard.`, 'success')
-    } catch {
+    } else {
       await alert('Could not copy to clipboard.', 'error')
     }
   }

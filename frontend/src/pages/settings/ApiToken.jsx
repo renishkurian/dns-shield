@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import PropTypes from 'prop-types'
 import Layout from '../../components/Layout'
+import copyText from '../../utils/copyText'
 import { Code, Key, Copy, RefreshCw, Trash2, CheckCircle, AlertCircle, Info } from 'lucide-react'
 import { useAlert } from '../../components/Toast'
 
@@ -45,8 +46,8 @@ export default function ApiToken({ user }) {
     setMsg({ type: 'ok', text: 'Token revoked successfully.' })
   }
 
-  const copy = () => {
-    navigator.clipboard.writeText(token)
+  const copy = async () => {
+    if (!(await copyText(token))) return
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
   }

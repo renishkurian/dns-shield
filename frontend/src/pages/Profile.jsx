@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import PropTypes from 'prop-types'
 import Layout from '../components/Layout'
+import copyText from '../utils/copyText'
 import { Key, Save, Eye, EyeOff, AlertCircle, CheckCircle, Copy, RefreshCw, Trash2, Code } from 'lucide-react'
 
 function getCsrf() {
@@ -46,8 +47,8 @@ export default function Profile({ user }) {
     setToken(null)
   }
 
-  const copyToken = () => {
-    navigator.clipboard.writeText(token)
+  const copyToken = async () => {
+    if (!(await copyText(token))) return
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
   }

@@ -42,6 +42,14 @@ def _parents(domain: str) -> list[str]:
     return out
 
 
+def site_of(domain: str) -> str:
+    """The shortest parent whose category also counts for this name: a.b.shop.co.uk → shop.co.uk"""
+    from dns_proxy.matcher import extract_domain_parts
+    _, base, suffix = extract_domain_parts(domain)
+    site = f'{base}.{suffix}' if base and suffix else domain
+    return next((p for p in reversed(_parents(domain)) if p == site or p.endswith('.' + site)), domain)
+
+
 def _fetch(model, names) -> dict:
     names = list(names)
     rows = {}
@@ -181,3 +189,52 @@ def count_by_category(qs, blocked_statuses) -> list[dict]:
         total['count'] += r['count']
         total['blocked'] += r['blocked']
     return sorted(totals.values(), key=lambda t: (-t['count'], t['category']))
+
+
+AUTO_KEY = 'ai_auto_categories'
+IDENTIFY_LOCK = 'query_category_identify'   # shared with the Identify button
+AUTO_PAUSE = 'category_auto_pause'
+PAUSE_AFTER_FAILURE = 3600
+SKIP_UNANSWERED = 7 * 86400
+
+
+def identify_pending() -> int:
+    """
+    Ask the AI about one batch of the most used sites without a category, if that is switched on.
+    Only site names are sent (shop.com, not user1.cdn.shop.com), never devices or addresses.
+    """
+    from collections import Counter
+
+    from django.core.cache import cache
+    from django.db.models import Count
+    from dns.ai_service import get_ai_config
+    from dns.models import QueryLog, SystemSetting
+
+    if not SystemSetting.objects.filter(key=AUTO_KEY, value='true').exists():
+        return 0
+    enabled, provider, _, _ = get_ai_config()
+    if not enabled or not provider or cache.get(AUTO_PAUSE):
+        return 0
+
+    rows = list(QueryLog.objects.order_by().values_list('domain').annotate(n=Count('id')))
+    known = lookup(d for d, _ in rows)
+    sites = Counter()
+    for domain, n in rows:
+        name = normalize_domain(domain)
+        if name and is_public_domain(name) and not known.get(domain, {}).get('category'):
+            sites[site_of(name)] += n
+    skip = cache.get_many([f'category_skip:{s}' for s in sites])
+    todo = [s for s, _ in sites.most_common() if f'category_skip:{s}' not in skip][:BATCH_SIZE]
+    if not todo or not cache.add(IDENTIFY_LOCK, '1', timeout=300):
+        return 0
+    try:
+        items, _ = classify(todo, feature='query_category')
+    except Exception:
+        cache.set(AUTO_PAUSE, '1', PAUSE_AFTER_FAILURE)
+        raise
+    finally:
+        cache.delete(IDENTIFY_LOCK)
+    # A name the AI leaves out must not hold up the queue.
+    answered = {i['domain'] for i in items}
+    cache.set_many({f'category_skip:{s}': '1' for s in todo if s not in answered}, SKIP_UNANSWERED)
+    return len(items)

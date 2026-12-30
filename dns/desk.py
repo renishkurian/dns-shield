@@ -90,13 +90,17 @@ def _guard(live):
 
 
 def _ai(live):
-    from dns.ai_service import get_ai_config, get_ai_fallback_config
+    from dns.ai_service import GATEWAY_PROVIDER, get_ai_config, get_ai_fallback_config
     from dns.models import AIUsageLog
     enabled, provider, _, _ = get_ai_config()
     if not enabled or not provider:
         return 'off', 'switched off'
     rows = AIUsageLog.objects.filter(timestamp__gte=timezone.now() - timedelta(days=7)).exclude(provider='')
     last = rows.order_by('-id').values_list('provider', 'status').first()
+    if provider == GATEWAY_PROVIDER:
+        rows = rows.filter(provider=GATEWAY_PROVIDER)   # older rows are about the previous AI
+        failing = rows.order_by('-id').values_list('status', flat=True).first() not in (None, 'ok')
+        return ('down', 'OmniRoute not answering') if failing else ('ok', 'using OmniRoute')
     fallback = 'fallback ready' if get_ai_fallback_config() else 'no fallback'
     if last is None:
         return 'ok', f'ready · {fallback}'

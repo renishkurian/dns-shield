@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { CheckCircle, Copy, Plus, Smartphone } from 'lucide-react'
 import { useAlert } from './Toast'
+import copyText from '../utils/copyText'
 
 function getCsrf() {
   return document.cookie.split(';').find(c => c.trim().startsWith('csrftoken='))?.split('=')[1] || ''
@@ -60,11 +61,10 @@ export default function PrivateDnsNames() {
   }
 
   const copy = async n => {
-    try {
-      await navigator.clipboard.writeText(n.hostname)
+    if (await copyText(n.hostname)) {
       setCopied(n.id)
       setTimeout(() => setCopied(null), 2000)
-    } catch {
+    } else {
       await alert('Copy is not available here. Select the name and copy it.', 'error')
     }
   }

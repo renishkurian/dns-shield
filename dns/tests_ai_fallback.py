@@ -56,6 +56,16 @@ class FallbackTests(TestCase):
         for key, value in values.items():
             SystemSetting.objects.update_or_create(key=key, defaults={'value': value})
 
+    def test_gateway_as_main_provider(self):
+        self.configure(ai_provider='omniroute', ai_fallback_enabled='false', ai_fallback_model='bad, good')
+        FakeGateway.broken_models = ('bad',)
+        self.assertEqual(ai_service.ask_ai('s', 'u'), 'from fallback')
+        self.assertEqual(self.rows(), [('omniroute', 'error'), ('omniroute', 'ok')])
+        FakeGateway.broken_models = ('bad', 'good')
+        self.assertRaisesMessage(ValueError, 'OmniRoute failed', ai_service.ask_ai, 's', 'u')
+        self.configure(ai_fallback_api_key='')
+        self.assertRaisesMessage(ValueError, 'needs a URL', ai_service.ask_ai, 's', 'u')
+
     def rows(self):
         return list(AIUsageLog.objects.order_by('id').values_list('provider', 'status'))
 

@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import PropTypes from 'prop-types'
 import Layout from '../../components/Layout'
+import copyText from '../../utils/copyText'
 import PrivateDnsNames from '../../components/PrivateDnsNames'
 import { CheckCircle, ChevronRight, Shield, Globe, Terminal, Smartphone, Copy, Lock, Info } from 'lucide-react'
 
@@ -17,8 +18,8 @@ export default function DoHSetup({ user }) {
   const [domain, setDomain] = useState('shield.rklab.online')
   const [copied, setCopied] = useState('')
 
-  const copy = (text, key) => {
-    navigator.clipboard.writeText(text)
+  const copy = async (text, key) => {
+    if (!(await copyText(text))) return
     setCopied(key)
     setTimeout(() => setCopied(''), 2000)
   }

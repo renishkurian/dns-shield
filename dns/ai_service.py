@@ -58,16 +58,19 @@ def get_ai_config():
     return enabled, provider, api_key, model
 
 
-def get_ai_fallback_config() -> dict | None:
+GATEWAY_PROVIDER = 'omniroute'  # ai_provider value: ask the gateway below first, not as a fallback
+
+
+def get_ai_fallback_config(as_main=False) -> dict | None:
     """OpenAI-compatible gateway (e.g. OmniRoute) used when the main provider fails.
 
-    Returns None unless it is switched on and has a URL, key and model.
+    Returns None unless it is switched on (or is the main provider) and has a URL, key and model.
     The model setting may list several, separated by commas; they are tried in order.
     """
     rows = dict(
         SystemSetting.objects.filter(key__startswith='ai_fallback_').values_list('key', 'value')
     )
-    if rows.get('ai_fallback_enabled') != 'true':
+    if not as_main and rows.get('ai_fallback_enabled') != 'true':
         return None
     config = {
         'base_url': (rows.get('ai_fallback_base_url') or '').strip().rstrip('/'),
@@ -486,6 +489,17 @@ def ask_ai(system_prompt: str, user_prompt: str, user=None, feature='unknown', q
         log(provider=provider or '', status='error', error_message=err)
         raise ValueError(err)
 
+    if provider == GATEWAY_PROVIDER:
+        gateway = get_ai_fallback_config(as_main=True)
+        if gateway is None:
+            err = 'OmniRoute needs a URL, an API key and a model in the AI settings.'
+            log(provider=provider, status='error', error_message=err)
+            raise ValueError(err)
+        result, errors = _ask_gateway(gateway, provider, system_prompt, user_prompt, json_kind, log)
+        if errors:
+            raise ValueError('OmniRoute failed: ' + '; '.join(errors))
+        return result
+
     fallback = get_ai_fallback_config()
     try:
         text, tokens_in, tokens_out, used_model = _call_provider(
@@ -506,27 +520,35 @@ def ask_ai(system_prompt: str, user_prompt: str, user=None, feature='unknown', q
 
     from dns.ai_progress import report_progress
     report_progress('Main AI provider failed — using the fallback…')
+    result, errors = _ask_gateway(fallback, 'fallback', system_prompt, user_prompt, json_kind, log)
+    if errors:
+        raise ValueError(f'{primary_error}\nFallback AI also failed: ' + '; '.join(errors)) from primary_error
+    return result
+
+
+def _ask_gateway(config, provider, system_prompt, user_prompt, json_kind, log):
+    """Try the gateway's models in order. Returns (result, []) or (None, why each model failed)."""
     deadline = time.monotonic() + FALLBACK_TIMEOUT
     errors = []
-    for i, name in enumerate(fallback['models']):
+    for i, name in enumerate(config['models']):
         left = deadline - time.monotonic()
         if left < 1:
             break
-        last = i == len(fallback['models']) - 1
+        last = i == len(config['models']) - 1
         try:
             text, tokens_in, tokens_out, used_model = _call_fallback(
-                fallback, name, system_prompt, user_prompt,
+                config, name, system_prompt, user_prompt,
                 timeout=left if last else min(left, FALLBACK_MODEL_TIMEOUT),
             )
             result = parse_json(text, json_kind) if json_kind else text
         except Exception as e:
-            log(provider='fallback', model=name, status='error', error_message=str(e))
+            log(provider=provider, model=name, status='error', error_message=str(e))
             errors.append(f'{name}: {e}')
             continue
-        log(text, provider='fallback', model=used_model,
+        log(text, provider=provider, model=used_model,
             tokens_input=tokens_in, tokens_output=tokens_out)
-        return result
-    raise ValueError(f'{primary_error}\nFallback AI also failed: ' + '; '.join(errors)) from primary_error
+        return result, []
+    return None, errors
 
 
 def generate_app_domains(app_name: str, user=None) -> list:

@@ -627,12 +627,11 @@ class QueryCategoryView(APIView):
 class QueryCategoryIdentifyView(APIView):
     """Ask AI for the category + score of names that miss one. One batch per request."""
     permission_classes = [IsAdminRole]
-    LOCK_KEY = 'query_category_identify'
 
     def post(self, request):
         from django.core.cache import cache
         from dns.ai_service import get_ai_config
-        from dns.domain_category import BATCH_SIZE, classify, is_public_domain, lookup
+        from dns.domain_category import BATCH_SIZE, IDENTIFY_LOCK, classify, is_public_domain, lookup
         from dns.domain_trust import dedupe_domains
 
         domains = _posted_domains(request)
@@ -648,7 +647,7 @@ class QueryCategoryIdentifyView(APIView):
             if not enabled or not provider:
                 return Response(
                     {'error': 'Turn on Smart AI in Settings and choose a provider first.'}, status=400)
-            if not cache.add(self.LOCK_KEY, '1', timeout=300):
+            if not cache.add(IDENTIFY_LOCK, '1', timeout=300):
                 return Response({'error': 'Already identifying websites. Try again shortly.'}, status=409)
             try:
                 items, _ = classify(todo[:BATCH_SIZE], user=request.user, feature='query_category')
@@ -656,7 +655,7 @@ class QueryCategoryIdentifyView(APIView):
             except Exception as exc:
                 return Response({'error': f'AI could not identify these websites: {exc}'}, status=503)
             finally:
-                cache.delete(self.LOCK_KEY)
+                cache.delete(IDENTIFY_LOCK)
         return Response({
             'items': lookup(domains),
             'identified': identified,

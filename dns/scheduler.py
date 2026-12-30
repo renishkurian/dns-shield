@@ -84,6 +84,15 @@ def check_ai_auto_profiler():
         logger.error('AI auto profiler tick failed: %s', e)
 
 
+def identify_categories():
+    """Find the category of new websites, when switched on in the AI settings."""
+    try:
+        from dns.domain_category import identify_pending
+        identify_pending()
+    except Exception as e:
+        logger.warning('Automatic website categories failed, next try in an hour: %s', e)
+
+
 def cleanup_old_query_logs():
     """
     Delete query logs older than log_retention_days (default 30).
@@ -152,6 +161,7 @@ def start_scheduler():
     _scheduler = BackgroundScheduler()
     _scheduler.add_job(check_scheduled_rules, 'interval', minutes=1, id='check_schedules', replace_existing=True)
     _scheduler.add_job(check_ai_auto_profiler, 'interval', minutes=1, id='ai_auto_profiler', replace_existing=True)
+    _scheduler.add_job(identify_categories, 'interval', minutes=10, id='identify_categories', replace_existing=True)
     _scheduler.add_job(
         cleanup_old_query_logs,
         'interval',
