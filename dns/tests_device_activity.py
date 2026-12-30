@@ -1,5 +1,6 @@
 """Network Map device sessions and summary. Run: python manage.py test dns.tests_device_activity"""
 from datetime import timedelta
+from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
@@ -34,8 +35,31 @@ class DeviceActivityTests(TestCase):
             '10.0.0.5': self.now - timedelta(minutes=38), '10.0.0.7': self.now - timedelta(minutes=2)})
 
     def test_endpoints_need_login(self):
-        for url in ('/api/clients/sessions', '/api/clients/activity?ip=10.0.0.5'):
+        for url in ('/api/clients/sessions', '/api/clients/visits?ip=10.0.0.5', '/api/clients/activity?ip=10.0.0.5'):
             self.assertIn(self.client.get(url).status_code, (401, 403))
+
+    def test_visits(self):
+        self.login()
+        for domain, category in (('tracker.com', 'ads'), ('news.com', 'news'), ('api.cloudy.com', 'tech'), ('cloudy.com', 'cloud')):
+            DomainCategory.objects.create(domain=domain, category=category)
+        base = 100
+        for seconds, domain, status in (
+            (0, 'www.news.com', 'allowed'), (1, 'img.news.com', 'allowed'), (2, 'tracker.com', 'blocked_list'),
+            (3, 'www.facebook.com', 'allowed'),       # part of the page, not a visit
+            (600, 'news.com', 'allowed'),             # still the same visit
+            (700, 'www.cloudy.com', 'allowed'), (800, 'tracker.com', 'allowed'), (900, 'mail.shop.com', 'allowed'),
+            (1000, 'banned.com', 'blocked_domain'), (1100, 'nas.local', 'allowed'),
+            (4000, 'm.news.com', 'allowed'),          # a new visit
+        ):
+            self.log('10.0.0.5', base - seconds / 60, domain, status)
+        for i in range(40):                           # looked up all day by a gadget
+            self.log('10.0.0.6', 5 + i * 10, 'gadget.com')
+        got = self.client.get('/api/clients/visits?ip=10.0.0.5').json()
+        self.assertEqual([(v['site'], v['category'], v['loaded'], v['blocked']) for v in got],
+                         [('news.com', 'news', 0, 0), ('news.com', 'news', 2, 1)])
+        with mock.patch('dns.device_activity.MAX_BUSY_SLOTS', 5):
+            self.assertEqual(self.client.get('/api/clients/visits?ip=10.0.0.6').json(), [])
+        self.assertEqual(self.client.get('/api/clients/visits?ip=x').status_code, 400)
 
     def test_activity(self):
         self.login()

@@ -20,6 +20,68 @@ function summaryText(data, range) {
   return parts.join(' ')
 }
 
+const SHOWN = 8
+
+/** Websites the device probably opened, guessed from the order of its lookups. */
+function Visits({ ip }) {
+  const [visits, setVisits] = useState(null)
+  const [failed, setFailed] = useState(false)
+  const [all, setAll] = useState(false)
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    const load = async () => {
+      try {
+        const res = await fetch(`/api/clients/visits?ip=${encodeURIComponent(ip)}`, { signal: ctrl.signal })
+        if (!res.ok) throw new Error(res.status)
+        const json = await res.json()
+        if (!ctrl.signal.aborted) { setVisits(json); setFailed(false) }
+      } catch {
+        if (!ctrl.signal.aborted) setFailed(true)
+      }
+    }
+    load()
+    const timer = setInterval(() => { if (!document.hidden) load() }, 60000)
+    return () => { ctrl.abort(); clearInterval(timer) }
+  }, [ip])
+
+  return (
+    <section>
+      <h4 className="text-sm font-semibold text-white">Visits in the last 24 hours <span className="ml-1 badge-gray">Estimate</span></h4>
+      <p className="text-xs text-slate-500 mb-3">Guessed from the order of lookups. Some visits are missed, and apps can look like websites.</p>
+      {failed && <p className="text-sm text-amber-300">Could not load the visits.</p>}
+      {!visits && !failed && <p className="text-sm text-slate-400 animate-pulse">Working out visits…</p>}
+      {visits?.length === 0 && <p className="text-sm text-slate-400">No website visits found. This is normal for smart devices.</p>}
+      {visits?.length > 0 && (
+        <ol className="border-l border-slate-700 ml-1 space-y-3">
+          {(all ? visits : visits.slice(0, SHOWN)).map(v => (
+            <li key={`${v.start}${v.site}`} className="relative pl-4">
+              <span className="absolute -left-[5px] top-1 w-2.5 h-2.5 rounded-full bg-brand-500" />
+              <p className="flex items-center gap-2 text-xs">
+                <span className="text-slate-500 shrink-0">{new Date(v.start).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                <span className="font-mono text-slate-200 truncate">{v.site}</span>
+                {v.category && <CategoryBadge name={v.category} />}
+              </p>
+              {v.loaded > 0 && (
+                <p className="text-[11px] text-slate-500">
+                  loaded {v.loaded} other name{v.loaded === 1 ? '' : 's'}
+                  {v.blocked > 0 && <span className="text-red-400">, {v.blocked} blocked</span>}
+                </p>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+      {visits?.length > SHOWN && (
+        <button onClick={() => setAll(a => !a)} className="mt-3 text-xs text-brand-400 hover:text-brand-300">
+          {all ? 'Show fewer' : `Show all ${visits.length}`}
+        </button>
+      )}
+    </section>
+  )
+}
+Visits.propTypes = { ip: PropTypes.string.isRequired }
+
 /** Side panel for one device on the Network Map: connected time, main sites, latest lookups. */
 export default function DevicePanel({ device, onClose }) {
   const { ip, id, title, icon: Icon, online, since } = device
@@ -93,6 +155,8 @@ export default function DevicePanel({ device, onClose }) {
         {data && (
           <>
             <p className="text-sm text-slate-300 leading-relaxed">{summaryText(data, range)}</p>
+
+            <Visits key={ip} ip={ip} />
 
             {data.sites.length > 0 && (
               <section>

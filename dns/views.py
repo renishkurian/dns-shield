@@ -2845,17 +2845,35 @@ class ClientSessionsView(APIView):
         return Response(sessions())
 
 
+def _device_ip(request):
+    """The `ip` parameter as a clean address, or None."""
+    import ipaddress
+    try:
+        return str(ipaddress.ip_address(request.query_params.get('ip', '').strip()))
+    except ValueError:
+        return None
+
+
 class ClientActivityView(APIView):
     """What one device (by IP) looked up, summed up for the Network Map panel."""
     @_cached_stats(ttl=10)
     def get(self, request):
-        import ipaddress
         from dns.device_activity import activity
-        try:
-            ip = str(ipaddress.ip_address(request.query_params.get('ip', '').strip()))
-        except ValueError:
+        ip = _device_ip(request)
+        if not ip:
             return Response({'error': 'That is not a valid device address.'}, status=400)
         return Response(activity(ip, _get_since(request)))
+
+
+class ClientVisitsView(APIView):
+    """Websites one device (by IP) probably opened in the last 24 hours."""
+    @_cached_stats(ttl=30)
+    def get(self, request):
+        from dns.device_activity import visits
+        ip = _device_ip(request)
+        if not ip:
+            return Response({'error': 'That is not a valid device address.'}, status=400)
+        return Response(visits(ip, dj_timezone.now() - timedelta(hours=24)))
 
 
 class LiveClientsView(APIView):

@@ -146,6 +146,7 @@ urlpatterns = [
     path('private-dns/<int:pk>', views.PrivateDnsNameDetailView.as_view()),
     path('clients/sessions', views.ClientSessionsView.as_view()),
     path('clients/activity', views.ClientActivityView.as_view()),
+    path('clients/visits', views.ClientVisitsView.as_view()),
     path('clients/live', views.LiveClientsView.as_view()),
     path('clients/<int:pk>/stats', views.ClientStatsView.as_view()),
 
