@@ -164,3 +164,20 @@ def filter_by_category(qs, category: str):
     return qs.filter(domain__in=[
         d for d in logged if (known.get(d, {}).get('category') or None) == wanted
     ])
+
+
+def count_by_category(qs, blocked_statuses) -> list[dict]:
+    """[{category, count, blocked}], most lookups first. Same categories as filter_by_category."""
+    from django.db.models import Count, Q
+
+    rows = list(qs.order_by().values('domain').annotate(
+        count=Count('id'), blocked=Count('id', filter=Q(status__in=blocked_statuses)),
+    ))
+    known = lookup(r['domain'] for r in rows)
+    totals = {}
+    for r in rows:
+        name = known.get(r['domain'], {}).get('category') or UNIDENTIFIED
+        total = totals.setdefault(name, {'category': name, 'count': 0, 'blocked': 0})
+        total['count'] += r['count']
+        total['blocked'] += r['blocked']
+    return sorted(totals.values(), key=lambda t: (-t['count'], t['category']))

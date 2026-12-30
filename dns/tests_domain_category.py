@@ -1,9 +1,11 @@
 """Website category + score. Run: python manage.py test dns.tests_domain_category"""
+from datetime import timedelta
 from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.test import TestCase
+from django.utils import timezone
 
 from dns.domain_category import lookup
 from dns.models import DomainCategory, DomainTrust, QueryLog, SystemSetting
@@ -77,6 +79,20 @@ class DomainCategoryTests(TestCase):
         self.assertEqual(len(got('')), 6)
         QueryLog.objects.all().delete()
         self.assertEqual(got('category=none'), [])
+
+    def test_category_counts(self):
+        cache.delete_many([f"stats:StatsCategoriesView:/api/stats/categories?range={r}" for r in ("24h", "7d")])
+        DomainCategory.objects.create(domain='shop.com', category='shopping')
+        for domain, status in (('shop.com', 'allowed'), ('www.shop.com', 'blocked_list'),
+                               ('www.shop.com', 'allowed'), ('new.com', 'blocked_ai'), ('old.com', 'allowed')):
+            QueryLog.objects.create(domain=domain, client_ip='10.0.0.5', status=status)
+        QueryLog.objects.filter(domain='old.com').update(timestamp=timezone.now() - timedelta(days=3))
+        self.assertEqual(self.client.get('/api/stats/categories?range=24h').json(), [
+            {'category': 'shopping', 'count': 3, 'blocked': 1},
+            {'category': 'none', 'count': 1, 'blocked': 1},
+        ])
+        week = self.client.get('/api/stats/categories?range=7d').json()
+        self.assertEqual(week[1], {'category': 'none', 'count': 2, 'blocked': 1})
 
     def test_access(self):
         self.client.force_login(get_user_model().objects.create_user('viewer', password='x'))

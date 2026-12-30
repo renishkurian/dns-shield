@@ -17,6 +17,7 @@ urlpatterns = [
     path('stats/top-allowed-domains', views.StatsTopAllowedDomainsView.as_view()),
     path('stats/top-clients', views.StatsTopClientsView.as_view()),
     path('stats/query-types', views.StatsQueryTypesView.as_view()),
+    path('stats/categories', views.StatsCategoriesView.as_view()),
     path('stats/upstream-servers', views.StatsUpstreamServersView.as_view()),
     path('stats/desk', views.StatsDeskView.as_view()),
     path('stats/ai-insight', views.StatsAIThreatInsightView.as_view()),

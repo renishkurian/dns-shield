@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import PropTypes from 'prop-types'
 import Layout from '../components/Layout'
 import { Activity, Bot, Shield, Clock, Database, TrendingUp, PieChart, Percent, ShieldAlert, ArrowRight, X } from 'lucide-react'
+import CategoryCounts from '../components/CategoryCounts'
 import CommandDesk from '../components/CommandDesk'
 import DoughnutChart from '../components/DoughnutChart'
 import LiveDevices from '../components/LiveDevices'
@@ -401,6 +402,8 @@ export default function Dashboard({ user, summary: initialSummary, hourly: initi
         <StatCard label="Avg response" value={`${stats.summary?.avg_latency_ms ?? 0} ms`} sub="per lookup" icon={TrendingUp} />
         <StatCard label="Blocklist size" value={stats.summary?.total_gravity?.toLocaleString()} sub="unique domains" icon={Database} />
       </div>
+
+      <CategoryCounts range={range} />
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
         <div className="lg:col-span-2 card">

@@ -355,6 +355,15 @@ class StatsUpstreamServersView(APIView):
         return Response(formatted)
 
 
+class StatsCategoriesView(APIView):
+    """Lookups per website category for the dashboard."""
+    @_cached_stats(ttl=60)
+    def get(self, request):
+        from dns.domain_category import count_by_category
+        qs = QueryLog.objects.filter(timestamp__gte=_get_since(request))
+        return Response(count_by_category(qs, BLOCKED_STATUSES))
+
+
 class StatsDeskView(APIView):
     """State of each DNS Shield module for the dashboard's command desk."""
     permission_classes = [IsAuthenticated]
