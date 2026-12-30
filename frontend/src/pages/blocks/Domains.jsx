@@ -8,8 +8,18 @@ function getCsrf() {
   return document.cookie.split(';').find(c => c.trim().startsWith('csrftoken='))?.split('=')[1] || ''
 }
 
+// Throws when the server refuses, so the page never shows a change that was not saved.
+async function changeRule(id, method, body) {
+  const res = await fetch(`/api/blocks/domains/${id}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
+    body: body && JSON.stringify(body),
+  })
+  if (!res.ok && !(method === 'DELETE' && res.status === 404)) throw new Error(`HTTP ${res.status}`)
+}
+
 function AddDomainModal({ onClose, onSave, user }) {
-  const [form, setForm] = useState({ domain: '', block_type: 'exact', layer: 'proxy', comment: '' })
+  const [form, setForm] = useState({ domain: '', block_type: 'exact', comment: '' })
   const [err, setErr] = useState('')
 
   const save = async () => {
@@ -39,8 +49,7 @@ function AddDomainModal({ onClose, onSave, user }) {
               Bare hostname only. Paste a full URL and the host will be extracted automatically.
             </p>
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
+          <div>
               <label className="label">Type</label>
               <select className="input" value={form.block_type}
                 onChange={e => setForm(f => ({...f, block_type: e.target.value}))}>
@@ -48,15 +57,6 @@ function AddDomainModal({ onClose, onSave, user }) {
                 <option value="wildcard">Wildcard (domain + subdomains)</option>
                 <option value="regex">Regex (advanced)</option>
               </select>
-            </div>
-            <div>
-              <label className="label">Layer</label>
-              <select className="input" value={form.layer}
-                onChange={e => setForm(f => ({...f, layer: e.target.value}))}>
-                <option value="proxy">DNS Proxy</option>
-                <option value="unbound">Unbound</option>
-              </select>
-            </div>
           </div>
           <div>
             <label className="label">Comment (optional)</label>
@@ -86,36 +86,51 @@ export default function BlocksDomains({ user, domains: initialDomains = [] }) {
   const isAdmin = user?.role === 'admin'
 
   const toggle = async (id, enabled) => {
-    await fetch(`/api/blocks/domains/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
-      body: JSON.stringify({ enabled: !enabled }),
-    })
-    setDomains(d => d.map(b => b.id === id ? { ...b, enabled: !b.enabled } : b))
+    try {
+      await changeRule(id, 'PATCH', { enabled: !enabled })
+      setDomains(d => d.map(b => b.id === id ? { ...b, enabled: !enabled } : b))
+    } catch {
+      await alert(`Could not turn the rule ${enabled ? 'off' : 'on'}. Nothing was changed.`, 'error')
+    }
+  }
+
+  const deleteRules = async (ids) => {
+    const deleted = new Set()
+    for (const id of ids) {
+      try {
+        await changeRule(id, 'DELETE')
+        deleted.add(id)
+      } catch {
+        // counted below
+      }
+    }
+    setDomains(d => d.filter(b => !deleted.has(b.id)))
+    setSelected(prev => new Set([...prev].filter(id => !deleted.has(id))))
+    const failed = ids.length - deleted.size
+    if (failed) await alert(`Could not delete ${failed} of ${ids.length} rules.`, 'error')
   }
 
   const deleteDomain = async (id) => {
-    if (!(await confirm('Delete this rule?'))) return
-    await fetch(`/api/blocks/domains/${id}`, { method: 'DELETE', headers: { 'X-CSRFToken': getCsrf() } })
-    setDomains(d => d.filter(b => b.id !== id))
+    if (await confirm('Delete this rule?')) await deleteRules([id])
   }
 
   const bulkDelete = async () => {
-    if (!(await confirm(`Delete ${selected.size} rules?`))) return
-    for (const id of selected) {
-      await fetch(`/api/blocks/domains/${id}`, { method: 'DELETE', headers: { 'X-CSRFToken': getCsrf() } })
-    }
-    setDomains(d => d.filter(b => !selected.has(b.id)))
-    setSelected(new Set())
+    if (await confirm(`Delete ${selected.size} rules?`)) await deleteRules([...selected])
   }
 
   const testBlock = async () => {
-    const res = await fetch('/api/blocks/domains/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
-      body: JSON.stringify({ domain: testDomain }),
-    })
-    setTestResult(await res.json())
+    setTestResult(null)
+    try {
+      const res = await fetch('/api/blocks/domains/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
+        body: JSON.stringify({ domain: testDomain }),
+      })
+      const data = await res.json()
+      setTestResult(res.ok || data.error ? data : { error: 'The test failed.' })
+    } catch {
+      setTestResult({ error: 'Could not reach DNS Shield.' })
+    }
   }
 
   const filtered = domains.filter(d =>
@@ -159,6 +174,8 @@ export default function BlocksDomains({ user, domains: initialDomains = [] }) {
             <button onClick={testBlock} className="btn-primary text-xs">Test</button>
             {testResult && (
               <div className="text-xs">
+                {testResult.error && <span className="text-amber-300">{testResult.error}</span>}
+                {testResult.domain && <span className="font-mono text-slate-300 mr-2">{testResult.domain}</span>}
                 <span className={testResult.result?.startsWith('blocked') ? 'text-red-400' : 'text-green-400'}>
                   {testResult.result}
                 </span>
@@ -179,7 +196,6 @@ export default function BlocksDomains({ user, domains: initialDomains = [] }) {
               </th>}
               <th className="text-left px-4 py-3">Domain</th>
               <th className="text-left px-4 py-3">Type</th>
-              <th className="text-left px-4 py-3">Layer</th>
               <th className="text-left px-4 py-3">Hits</th>
               <th className="text-left px-4 py-3">Comment</th>
               {isAdmin && <th className="px-4 py-3 w-20 text-right">Actions</th>}
@@ -194,7 +210,6 @@ export default function BlocksDomains({ user, domains: initialDomains = [] }) {
                 </td>}
                 <td className="px-4 py-3 font-mono text-xs text-slate-200">{d.domain}</td>
                 <td className="px-4 py-3"><span className={TYPE_COLORS[d.block_type] || 'badge-gray'}>{d.block_type}</span></td>
-                <td className="px-4 py-3 text-slate-400 text-xs">{d.layer}</td>
                 <td className="px-4 py-3 text-slate-500 text-xs">{d.hit_count || 0}</td>
                 <td className="px-4 py-3 text-slate-500 text-xs truncate max-w-32">{d.comment}</td>
                 {isAdmin && <td className="px-4 py-3">

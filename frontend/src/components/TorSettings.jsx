@@ -1,36 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { Copy, CheckCircle, RefreshCw, Globe } from 'lucide-react'
+import copyText from '../utils/copyText'
 
 function getCsrf() {
   return document.cookie.split(';').find(c => c.trim().startsWith('csrftoken='))?.split('=')[1] || ''
-}
-
-/** Works on HTTP LAN IPs where navigator.clipboard is unavailable. */
-async function copyText(text) {
-  if (!text) return false
-  if (navigator.clipboard?.writeText && window.isSecureContext) {
-    try {
-      await navigator.clipboard.writeText(text)
-      return true
-    } catch {
-      // fall through
-    }
-  }
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.setAttribute('readonly', '')
-    ta.style.cssText = 'position:fixed;left:-9999px;top:0'
-    document.body.appendChild(ta)
-    ta.focus()
-    ta.select()
-    ta.setSelectionRange(0, text.length)
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    return ok
-  } catch {
-    return false
-  }
 }
 
 export default function TorSettings() {

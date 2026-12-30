@@ -1,6 +1,7 @@
 """
 All REST API serializers for DNS Shield.
 """
+import re
 from rest_framework import serializers
 from django.contrib.auth.models import User
 from dns.models import (
@@ -59,6 +60,10 @@ def _normalize_block_domain(value: str, *, allow_regex: bool = False) -> str:
                 'This pattern will never match — regex rules are matched against the bare '
                 'hostname only (no scheme/path), e.g. use "doubleclick\\.net$" not "https://doubleclick.net/".'
             )
+        try:
+            re.compile(raw)
+        except re.error as exc:
+            raise serializers.ValidationError(f'This is not a valid regex: {exc}.')
         return raw
 
     candidate = raw

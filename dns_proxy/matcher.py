@@ -597,6 +597,33 @@ class Matcher:
         verdict = self.adblock_verdict(domain)
         return verdict[1] if verdict and verdict[0] == 'exception' else None
 
+    def explain(self, domain: str) -> tuple[str, str | None]:
+        """
+        (result, rule) for the Test Domain box, checked in the same order as
+        DNSShieldResolver. Rules for one device group are not included.
+        """
+        from dns_proxy.proxy import CANARY_DOMAINS
+        if self.canary_blocking_enabled and domain.lower() in CANARY_DOMAINS:
+            return 'blocked_domain', 'Canary (DoH/iCloud Bypass)'
+        if self.is_allowed(domain):
+            return 'allowed', 'allowlist'
+        verdict = self.adblock_verdict(domain) if self.adblock_engine_enabled else None
+        if verdict and verdict[0] == 'exception':
+            return 'allowed', f'Adlist exception: {verdict[1]}'
+        pattern = self.match_pattern(domain)
+        if pattern:
+            return 'blocked_pattern', pattern[1]
+        rule = self.match_domain(domain)
+        if rule:
+            return 'blocked_domain', rule
+        if self.in_gravity(domain):
+            return 'blocked_list', 'gravity'
+        if self.dga_protection_enabled and self.is_dga(domain):
+            return 'blocked_ai', 'AI: High Entropy (DGA)'
+        if verdict:
+            return 'blocked_list', f'Adblock: {verdict[1]}'
+        return 'allowed', None
+
     def is_dga(self, domain: str) -> bool:
         """
         Check if domain is likely Algorithmically Generated (DGA) 

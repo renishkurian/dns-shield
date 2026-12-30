@@ -776,22 +776,15 @@ class BlockedDomainDetailView(APIView):
 
 class BlockedDomainTestView(APIView):
     def post(self, request):
-        domain = request.data.get('domain', '').strip()
-        if not domain:
-            return Response({'error': 'domain required'}, status=400)
+        from rest_framework.exceptions import ValidationError
+        from dns.serializers import _normalize_block_domain
         from dns_proxy.matcher import get_matcher
-        matcher = get_matcher()
-        if matcher.is_allowed(domain):
-            return Response({'result': 'allowed', 'rule': 'allowlist'})
-        p = matcher.match_pattern(domain)
-        if p:
-            return Response({'result': 'blocked_pattern', 'rule': p[1]})
-        d = matcher.match_domain(domain)
-        if d:
-            return Response({'result': 'blocked_domain', 'rule': d})
-        if matcher.in_gravity(domain):
-            return Response({'result': 'blocked_list', 'rule': 'gravity'})
-        return Response({'result': 'allowed', 'rule': None})
+        try:
+            domain = _normalize_block_domain(str(request.data.get('domain') or ''))
+        except (ValidationError, ValueError):
+            return Response({'error': 'Enter a domain name, for example ads.example.com.'}, status=400)
+        result, rule = get_matcher().explain(domain)
+        return Response({'domain': domain, 'result': result, 'rule': rule})
 
 
 # ─── PATTERNS ─────────────────────────────────────────────────────────────────
@@ -1218,6 +1211,13 @@ class SettingsView(APIView):
         return Response(public_settings())
 
     def patch(self, request):
+        from dns.dns_settings import problem
+        saved = dict(SystemSetting.objects.values_list('key', 'value'))
+        # Only changed values: a page that sends everything must not fail on an old one.
+        errors = {k: why for k, v in request.data.items()
+                  if str(v) != saved.get(k) and (why := problem(k, str(v)))}
+        if errors:
+            return Response({'errors': errors}, status=400)
         for key, value in request.data.items():
             if key in ('ai_has_key', 'ai_fallback_has_key'):
                 continue  # read-only flags, echoed back by pages that save every setting
@@ -2261,6 +2261,8 @@ class SystemStatusView(APIView):
                     rebinding_total=Count('id', filter=Q(resolved_by__icontains='DNS Rebinding') | Q(matched_rule__icontains='DNS Rebinding')),
                     https_ech_total=Count('id', filter=Q(resolved_by__icontains='ECH Guard') | Q(matched_rule__icontains='ECH Guard')),
                     rate_limit_total=Count('id', filter=Q(resolved_by__icontains='Rate Limit') | Q(matched_rule__icontains='Rate Limit')),
+                    disable_ipv6_total=Count('id', filter=Q(resolved_by='Blocked (IPv6 Disabled)')),
+                    disable_ipv6_24h=Count('id', filter=Q(resolved_by='Blocked (IPv6 Disabled)', timestamp__gte=since_24h)),
                     cname_24h=Count('id', filter=(Q(resolved_by__icontains='CNAME Uncloaking') | Q(matched_rule__startswith='CNAME')) & Q(timestamp__gte=since_24h)),
                     canary_24h=Count('id', filter=(Q(resolved_by__icontains='Canary') | Q(matched_rule__startswith='Canary')) & Q(timestamp__gte=since_24h)),
                     dga_24h=Count('id', filter=(Q(status='blocked_ai') | Q(resolved_by__icontains='Blocked (AI)')) & Q(timestamp__gte=since_24h)),
@@ -2271,6 +2273,8 @@ class SystemStatusView(APIView):
                 )
                 dj_cache.set('stats:module_db_counts', db_counts, 120)
             modules_info = _modules_info(db_counts)
+            modules_info['counts']['disable_ipv6'] = {
+                'total': db_counts.get('disable_ipv6_total', 0), '24h': db_counts.get('disable_ipv6_24h', 0)}
         except Exception:
             modules_info = {
                 'adblock_installed': False,
@@ -2379,7 +2383,14 @@ class SystemDiagnosticsView(APIView):
             sock.close()
             resp = dnslib.DNSRecord.parse(data)
             elapsed = round((time.monotonic() - t0) * 1000, 1)
-            is_blocked = resp.header.rcode == dnslib.RCODE.NXDOMAIN or len(resp.rr) == 0
+            # Depending on the block mode, a blocked name gets an error or one of our own addresses.
+            from dns_proxy.matcher import detect_block_page_ip
+            saved = dict(SystemSetting.objects.filter(
+                key__in=['block_ip_v4', 'block_page_ip']).values_list('key', 'value'))
+            ours = {'0.0.0.0', saved.get('block_ip_v4'), detect_block_page_ip(saved.get('block_page_ip', ''))}
+            answers = [str(rr.rdata) for rr in resp.rr if rr.rtype == dnslib.QTYPE.A]
+            is_blocked = (resp.header.rcode in (dnslib.RCODE.NXDOMAIN, dnslib.RCODE.REFUSED)
+                          or not resp.rr or (bool(answers) and set(answers) <= ours))
             results['block_test'] = {
                 'success': is_blocked,
                 'domain': 'doubleclick.net',
@@ -2390,16 +2401,9 @@ class SystemDiagnosticsView(APIView):
         except Exception as e:
             results['block_test'] = {'success': False, 'error': str(e)}
 
-        # 3. Test Upstream Unbound (127.0.0.1:5335)
-        up_host = '127.0.0.1'
-        up_port = 5335
-        try:
-            h = SystemSetting.objects.filter(key='upstream_dns_host').first()
-            if h and h.value: up_host = h.value
-            p = SystemSetting.objects.filter(key='upstream_dns_port').first()
-            if p and p.value: up_port = int(p.value)
-        except Exception:
-            pass
+        # 3. Test the upstream the proxy was started with
+        from django.conf import settings as dj_settings
+        up_host, up_port = dj_settings.UPSTREAM_DNS, dj_settings.UPSTREAM_DNS_PORT
 
         t0 = time.monotonic()
         try:
@@ -2917,6 +2921,27 @@ class SystemDbMaintenanceView(APIView):
 
         _threading.Thread(target=_run, name='db-maintenance', daemon=True).start()
         return Response({'ok': True, 'message': 'Database optimisation started.'})
+
+
+class ClientSessionsView(APIView):
+    """{ip: connected since} for the Network Map."""
+    @_cached_stats(ttl=20)
+    def get(self, request):
+        from dns.device_activity import sessions
+        return Response(sessions())
+
+
+class ClientActivityView(APIView):
+    """What one device (by IP) looked up, summed up for the Network Map panel."""
+    @_cached_stats(ttl=10)
+    def get(self, request):
+        import ipaddress
+        from dns.device_activity import activity
+        try:
+            ip = str(ipaddress.ip_address(request.query_params.get('ip', '').strip()))
+        except ValueError:
+            return Response({'error': 'That is not a valid device address.'}, status=400)
+        return Response(activity(ip, _get_since(request)))
 
 
 class LiveClientsView(APIView):

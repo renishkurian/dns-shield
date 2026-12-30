@@ -147,7 +147,12 @@
     from { offset-distance: 0%; }
     to { offset-distance: 100%; }
   }
+  .net-flow { animation: net-flow 1.6s linear infinite; }
+  @keyframes net-flow {
+    to { stroke-dashoffset: 14; }
+  }
   @media (prefers-reduced-motion: reduce) {
+    .net-flow { animation: none; }
     .desk-sweep { animation: none; }
     .desk-dot { display: none; }
   }

@@ -1,10 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import PropTypes from 'prop-types'
 import Layout from '../components/Layout'
+import DeviceOrbit from '../components/DeviceOrbit'
+import DevicePanel from '../components/DevicePanel'
+import { formatLastSeen } from '../utils/deviceTime'
 import { 
   Network, Search, Monitor, Smartphone, 
-  Watch, Laptop, Tablet, Wifi, Info, Tag, User,
-  HardDrive, Tv, Globe, Clock, Server, Cpu
+  Watch, Laptop, Tablet, Info,
+  HardDrive, Tv, Globe
 } from 'lucide-react'
 
 function getCsrf() {
@@ -26,21 +29,16 @@ const getDeviceIcon = (deviceType = '', vendor = '', hostname = '') => {
   return Monitor
 }
 
-function formatLastSeen(ts) {
-  if (!ts) return 'Never'
-  const d = new Date(ts)
-  const ago = (Date.now() - d.getTime()) / 1000
-  if (ago < 60) return 'Just now'
-  if (ago < 3600) return `${Math.floor(ago / 60)}m ago`
-  if (ago < 86400) return `${Math.floor(ago / 3600)}h ago`
-  return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-}
+const REFRESH_MS = 30000
 
 export default function NetworkMap({ user: currentUser, clients: initialClients = [] }) {
   const [clients, setClients] = useState(() => (Array.isArray(initialClients) ? initialClients : []))
   const [scanning, setScanning] = useState(false)
   const [scanPhase, setScanPhase] = useState('')
   const [scanStats, setScanStats] = useState({ found: 0, enriched: 0 })
+  const [sessions, setSessions] = useState({})  // ip → connected since
+  const [selectedIp, setSelectedIp] = useState(null)
+  const closePanel = useCallback(() => setSelectedIp(null), [])
   const pollRef = useRef(null)
 
   const stopPolling = () => {
@@ -88,6 +86,26 @@ export default function NetworkMap({ user: currentUser, clients: initialClients 
 
   useEffect(() => () => stopPolling(), [])
 
+  useEffect(() => {
+    const load = async () => {
+      if (document.hidden) return
+      refreshClients()
+      try {
+        const res = await fetch('/api/clients/sessions')
+        if (res.ok) setSessions(await res.json())
+      } catch {
+        // keep the last known times
+      }
+    }
+    load()
+    const timer = setInterval(load, REFRESH_MS)
+    document.addEventListener('visibilitychange', load)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', load)
+    }
+  }, [])
+
   const runScan = async () => {
     setScanning(true)
     setScanPhase('starting')
@@ -107,6 +125,23 @@ export default function NetworkMap({ user: currentUser, clients: initialClients 
       setScanPhase('error')
     }
   }
+
+  const saved = new Set(clients.map(c => c.ip))
+  const devices = [
+    ...clients,
+    ...Object.keys(sessions).filter(ip => !saved.has(ip)).map(ip => ({ ip })),  // connected but never saved
+  ].map(c => ({
+    ...c,
+    title: [c.nickname, c.name, c.hostname, c.vendor].find(n => n && n !== 'Unknown') || c.ip,
+    icon: getDeviceIcon(c.device_type, c.vendor, c.hostname),
+    since: sessions[c.ip],
+    online: Boolean(sessions[c.ip] || c.is_active),
+  }))
+  const online = devices.filter(d => d.online)
+    .sort((a, b) => new Date(a.since || Date.now()) - new Date(b.since || Date.now()))
+  const away = devices.filter(d => !d.online)
+    .sort((a, b) => new Date(b.last_seen || 0) - new Date(a.last_seen || 0))
+  const selected = devices.find(d => d.ip === selectedIp)
 
   return (
     <Layout user={currentUser} currentPath="/network/map" title="Network Map">
@@ -146,101 +181,43 @@ export default function NetworkMap({ user: currentUser, clients: initialClients 
         </div>
       )}
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-        {(clients || []).map(c => {
-          const Icon = getDeviceIcon(c.device_type, c.vendor, c.hostname)
-          const title = c.nickname || c.name || c.hostname || c.vendor || 'Unknown Device'
-          return (
-            <div key={c.id} className="card group hover:border-brand-500/30 transition-all hover:scale-[1.02] duration-300">
-              <div className="flex items-start justify-between mb-4">
-                <div className="w-12 h-12 bg-slate-800 rounded-2xl flex items-center justify-center text-slate-400 group-hover:text-brand-400 transition-colors">
-                  <Icon size={24} />
-                </div>
-                {c.is_active ? (
-                  <div className="flex items-center gap-1.5 px-2 py-1 bg-emerald-500/10 rounded-lg">
-                    <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                    <span className="text-[9px] font-black text-emerald-400 uppercase tracking-tighter">Online</span>
-                  </div>
-                ) : (
-                  <div className="px-2 py-1 bg-slate-800 text-slate-600 rounded-lg text-[9px] font-black uppercase tracking-tighter">
-                    Offline
-                  </div>
-                )}
-              </div>
+      {online.length > 0 && (
+        <div className="card mb-6">
+          <h3 className="font-bold text-white text-sm">Connected now</h3>
+          <p className="text-xs text-slate-500 mb-4">
+            The time shows how long each device has been connected. Its ring fills up over 24 hours. Click a device to see what it looks up.
+          </p>
+          <DeviceOrbit devices={online} onSelect={d => setSelectedIp(d.ip)} />
+        </div>
+      )}
 
-              <h3 className="text-sm font-bold text-white truncate mb-0.5" title={title}>
-                {title}
-              </h3>
-              {c.hostname && (c.nickname || c.name) && c.hostname !== title && (
-                <p className="text-[10px] text-slate-500 font-mono truncate mb-2">{c.hostname}</p>
-              )}
-
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[11px] text-slate-400 font-mono">
-                  <Wifi size={10} className="text-slate-600 shrink-0" />
-                  {c.ip}
-                </div>
-                {c.mac && (
-                  <div className="flex items-center gap-1.5 text-[10px] text-slate-500 font-mono">
-                    <Tag size={10} className="text-slate-700 shrink-0" />
-                    {c.mac}
-                  </div>
-                )}
-                {c.vendor && (
-                  <div className="flex items-center gap-1.5 text-[10px] text-slate-500 truncate">
-                    <Cpu size={10} className="text-slate-700 shrink-0" />
-                    {c.vendor}
-                  </div>
-                )}
-                {c.os_hint && (
-                  <div className="flex items-center gap-1.5 text-[10px] text-brand-300/80 truncate" title={c.os_hint}>
-                    <Monitor size={10} className="text-brand-500/60 shrink-0" />
-                    {c.os_hint}
-                  </div>
-                )}
-                {c.open_ports && (
-                  <div className="flex items-start gap-1.5 text-[10px] text-slate-500" title={c.open_ports}>
-                    <Server size={10} className="text-slate-700 shrink-0 mt-0.5" />
-                    <span className="line-clamp-2 font-mono leading-relaxed">{c.open_ports}</span>
-                  </div>
-                )}
-                <div className="flex items-center gap-1.5 text-[10px] text-slate-600">
-                  <Clock size={10} className="shrink-0" />
-                  Seen {formatLastSeen(c.last_seen)}
-                </div>
-              </div>
-
-              <div className="mt-4 pt-4 border-t border-slate-700/30 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="flex items-center gap-1 text-[10px] text-slate-500 truncate">
-                    <User size={10} />
-                    {c.group_name || 'Global'}
-                  </span>
-                  {c.device_type && c.device_type !== 'other' && (
-                    <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[9px] font-bold uppercase tracking-wider text-slate-400">
-                      {c.device_type}
-                    </span>
-                  )}
-                </div>
-                <a
-                  href={`/clients/${c.id}`}
-                  className="text-[10px] font-bold text-brand-400 hover:text-brand-300 uppercase tracking-wider shrink-0"
-                >
-                  Manage
-                </a>
-              </div>
-            </div>
-          )
-        })}
-
-        {!clients.length && (
-          <div className="col-span-full card py-20 text-center">
-            <Search size={48} className="text-slate-800 mx-auto mb-4" />
-            <h3 className="text-slate-500 font-bold">No Devices Found</h3>
-            <p className="text-slate-600 text-sm">Run a discovery scan to populate your network map.</p>
+      {away.length > 0 && (
+        <div className="card">
+          <h3 className="font-bold text-white text-sm mb-4">Not connected <span className="text-slate-500 font-medium">{away.length}</span></h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+            {away.map(d => (
+              <button key={d.ip} onClick={() => setSelectedIp(d.ip)}
+                className="flex items-center gap-3 p-3 rounded-xl border border-slate-700/50 text-left hover:border-brand-500/50 transition-colors">
+                <d.icon size={20} className="text-slate-500 shrink-0" />
+                <span className="min-w-0">
+                  <span className="block text-xs font-semibold text-slate-300 truncate">{d.title}</span>
+                  <span className="block text-[11px] text-slate-500 truncate"><span className="font-mono">{d.ip}</span> · {formatLastSeen(d.last_seen)}</span>
+                </span>
+              </button>
+            ))}
           </div>
-        )}
-      </div>
+        </div>
+      )}
+
+      {!devices.length && (
+        <div className="card py-20 text-center">
+          <Search size={48} className="text-slate-800 mx-auto mb-4" />
+          <h3 className="text-slate-500 font-bold">No Devices Found</h3>
+          <p className="text-slate-600 text-sm">Run a discovery scan to populate your network map.</p>
+        </div>
+      )}
+
+      {selected && <DevicePanel device={selected} onClose={closePanel} />}
 
       <div className="mt-12 bg-brand-500/5 border border-brand-500/10 rounded-2xl p-6">
         <div className="flex items-start gap-4">

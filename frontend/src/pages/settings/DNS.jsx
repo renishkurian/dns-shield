@@ -8,16 +8,24 @@ import {
   Copy, Check, Terminal
 } from 'lucide-react'
 import { Link } from '@inertiajs/react'
-import { useAlert } from '../../components/Toast'
+import writeClipboard from '../../utils/copyText'
 
 function getCsrf() {
   return document.cookie.split(';').find(c => c.trim().startsWith('csrftoken='))?.split('=')[1] || ''
 }
 
+// Used by the proxy when a setting was never saved. Every other switch starts on.
+const DEFAULTS = {
+  disable_ipv6: 'false', anonymize_client_ip: 'false',
+  upstream_mode: 'fallback', block_mode: 'nxdomain', block_page_allow_proceed: 'true',
+}
+
 export default function DNSSettings({ user, settings: initial = {} }) {
-  const { alert } = useAlert()
   const [settings, setSettings] = useState(initial)
+  const [stored, setStored] = useState(initial)  // what the server has
   const [saved, setSaved] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [errors, setErrors] = useState({})
   const [reloading, setReloading] = useState(false)
   const [status, setStatus] = useState(null)
   const [statusLoading, setStatusLoading] = useState(true)
@@ -26,8 +34,8 @@ export default function DNSSettings({ user, settings: initial = {} }) {
   const [copiedCmd, setCopiedCmd] = useState(null)
   const isAdmin = user?.role === 'admin'
 
-  const copyText = (text, id) => {
-    navigator.clipboard.writeText(text)
+  const copyText = async (text, id) => {
+    if (!(await writeClipboard(text))) return
     setCopiedCmd(id)
     setTimeout(() => setCopiedCmd(null), 2500)
   }
@@ -53,6 +61,7 @@ export default function DNSSettings({ user, settings: initial = {} }) {
         if (res.ok) {
           const data = await res.json()
           setSettings(data)
+          setStored(data)
         }
       } catch {
         // ignore
@@ -74,43 +83,52 @@ export default function DNSSettings({ user, settings: initial = {} }) {
         const data = await res.json()
         setDiagResult(data)
         fetchStatus()
+      } else {
+        setDiagResult({ error: 'The test could not run.' })
       }
-    } catch (e) {
-      setDiagResult({ error: e.message })
+    } catch {
+      setDiagResult({ error: 'Could not reach DNS Shield.' })
     } finally {
       setDiagLoading(false)
     }
   }
 
+  // Only what changed on this page: other settings may have moved on since it was opened.
   const save = async () => {
-    await fetch('/api/settings', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
-      body: JSON.stringify(settings),
-    })
-    setSaved(true)
-    setTimeout(() => setSaved(false), 3000)
+    const changes = Object.fromEntries(changedKeys.map(k => [k, settings[k]]))
+    setSaving(true)
+    setErrors({})
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCsrf() },
+        body: JSON.stringify(changes),
+      })
+      if (res.ok) {
+        setStored(s => ({ ...s, ...changes }))
+        setSaved(true)
+        setTimeout(() => setSaved(false), 3000)
+      } else {
+        const data = await res.json().catch(() => ({}))
+        setErrors(data.errors || { form: 'The settings were not saved.' })
+      }
+    } catch {
+      setErrors({ form: 'Could not reach DNS Shield. The settings were not saved.' })
+    } finally {
+      setSaving(false)
+    }
   }
 
   const reloadProxy = async () => {
     setReloading(true)
-    await fetch('/api/system/reload-proxy', { method: 'POST', headers: { 'X-CSRFToken': getCsrf() } })
+    try {
+      const res = await fetch('/api/system/reload-proxy', { method: 'POST', headers: { 'X-CSRFToken': getCsrf() } })
+      setErrors(res.ok ? {} : { form: 'The proxy could not be reloaded.' })
+    } catch {
+      setErrors({ form: 'Could not reach DNS Shield.' })
+    }
     setReloading(false)
     fetchStatus()
-  }
-
-  const detectUnbound = async () => {
-    const res = await fetch('/api/system/unbound/detect')
-    const data = await res.json()
-    if (data.installed) {
-      setSettings(s => ({
-        ...s,
-        upstream_dns: data.recommendation.host,
-        upstream_port: data.recommendation.port
-      }))
-    } else {
-      await alert("Unbound service not found on this system.", 'error')
-    }
   }
 
   const isConnected = status?.is_client_connected
@@ -145,7 +163,7 @@ export default function DNSSettings({ user, settings: initial = {} }) {
       key: 'module_adblock_engine',
       countKey: 'adblock',
       name: 'Native Brave Rust Adblock Engine',
-      desc: 'Executes high-throughput compiled Rust adblock engine rules for advanced Adblock Plus / uBlock Origin rule syntax and fast network pattern matching.',
+      desc: 'Executes high-throughput compiled Rust adblock engine rules for advanced Adblock Plus / uBlock Origin rule syntax and fast network pattern matching. Runs after your blocklists, so a low count is normal: they catch most ads first.',
       icon: Zap,
       color: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20',
     },
@@ -183,7 +201,6 @@ export default function DNSSettings({ user, settings: initial = {} }) {
     },
     {
       key: 'anonymize_client_ip',
-      countKey: 'anonymize_client_ip',
       name: 'Anonymize Client IPs',
       desc: 'Masks the last IPv4 octet (or the IPv6 interface identifier) before writing query logs and live stats, so per-device browsing history is not retained in plain form.',
       icon: Lock,
@@ -193,40 +210,33 @@ export default function DNSSettings({ user, settings: initial = {} }) {
 
   const toggleModule = (key) => {
     if (!isAdmin) return
-    const currentVal = settings[key] ?? 'true'
+    const currentVal = settings[key] ?? DEFAULTS[key] ?? 'true'
     const newVal = currentVal === 'false' ? 'true' : 'false'
     setSettings(s => ({ ...s, [key]: newVal }))
   }
 
   const fields = [
-    { 
-      key: 'upstream_dns', 
-      label: 'Upstream DNS IP', 
-      placeholder: '127.0.0.1', 
-      desc: 'Unbound resolver IP (defaults to 127.0.0.1)',
-      action: { label: 'Auto-detect', onClick: detectUnbound, icon: Globe }
-    },
-    { key: 'upstream_port', label: 'Upstream DNS Port', placeholder: '5335', desc: 'Unbound port (defaults to 5335)' },
-    { key: 'proxy_host', label: 'Proxy Bind Host', placeholder: '0.0.0.0', desc: 'Interface to bind DNS proxy' },
-    { key: 'proxy_port', label: 'Proxy Port', placeholder: '53', desc: 'DNS proxy port (53 is standard UDP/TCP)' },
     { key: 'log_retention_days', label: 'Log Retention (days)', placeholder: '30', desc: 'Auto-delete query logs after N days' },
     {
       key: 'upstream_extra_servers',
       label: 'Extra Upstream Servers',
       placeholder: '1.1.1.1:53, 8.8.8.8:53',
-      desc: 'Comma-separated host:port list used alongside the primary upstream above',
+      desc: 'Comma-separated host:port list used alongside the main upstream',
     },
     {
       key: 'upstream_mode',
       label: 'Upstream Mode',
-      placeholder: 'fallback',
-      desc: '"fallback" tries servers in order; "fastest" races all servers and uses the quickest reply',
+      options: [['fallback', 'Fallback: try servers in order'], ['fastest', 'Fastest: ask all, use the quickest reply']],
+      desc: 'Only matters when extra upstream servers are set',
     },
     {
       key: 'block_mode',
       label: 'Block Response Mode',
-      placeholder: 'nxdomain',
-      desc: 'How blocked queries are answered: nxdomain | refused | null_ip | custom_ip | block_page (show a block page with an optional "Proceed anyway" button)',
+      options: [
+        ['nxdomain', 'Say the site does not exist (NXDOMAIN)'], ['refused', 'Refuse the lookup'],
+        ['null_ip', 'Answer 0.0.0.0'], ['custom_ip', 'Answer the custom block IP below'], ['block_page', 'Show the block page'],
+      ],
+      desc: 'How blocked lookups are answered',
     },
     {
       key: 'block_page_ip',
@@ -237,8 +247,8 @@ export default function DNSSettings({ user, settings: initial = {} }) {
     {
       key: 'block_page_allow_proceed',
       label: 'Block Page: Allow "Proceed anyway"',
-      placeholder: 'true',
-      desc: 'true = users can unblock a site for their own device from the block page; false = the page only explains the block',
+      options: [['true', 'Yes: people can unblock a site for their own device'], ['false', 'No: only explain the block']],
+      desc: 'Used when Block Response Mode shows the block page',
     },
     {
       key: 'block_page_proceed_minutes',
@@ -301,6 +311,10 @@ export default function DNSSettings({ user, settings: initial = {} }) {
       desc: 'Serve an expired cache entry for this long if every upstream is unreachable. 0 disables',
     },
   ]
+
+  const moduleKeys = modules.map(m => m.key)
+  const changedKeys = [...moduleKeys, ...fields.map(f => f.key)].filter(k => (settings[k] ?? '') !== (stored[k] ?? ''))
+  const modulesChanged = changedKeys.some(k => moduleKeys.includes(k))
 
   return (
     <Layout user={user} currentPath="/settings/dns" title="DNS Settings">
@@ -383,15 +397,16 @@ export default function DNSSettings({ user, settings: initial = {} }) {
 
             <div className="p-3 rounded-xl bg-slate-800/40 border border-slate-800">
               <span className="text-slate-500 text-[11px] block">Proxy Port 53</span>
-              <span className="text-emerald-400 font-semibold text-sm mt-0.5 flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              <span className={`${isProxyUp ? 'text-emerald-400' : 'text-rose-400'} font-semibold text-sm mt-0.5 flex items-center gap-1`}>
+                <span className={`w-2 h-2 rounded-full ${isProxyUp ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`} />
                 {isProxyUp ? 'Listening' : 'Offline'}
               </span>
             </div>
           </div>
 
           {/* Diagnostic Results Box */}
-          {diagResult && (
+          {diagResult?.error && <p className="mt-4 text-sm text-amber-300">{diagResult.error}</p>}
+          {diagResult && !diagResult.error && (
             <div className="mt-4 p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-2.5 animate-in fade-in">
               <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                 <span className="font-bold text-white uppercase tracking-wider text-[11px] flex items-center gap-1.5">
@@ -425,7 +440,7 @@ export default function DNSSettings({ user, settings: initial = {} }) {
                     )}
                   </div>
                   <p className="text-[11px] font-mono text-slate-300">
-                    {diagResult.block_test?.success ? `${diagResult.block_test.domain} (Blocked NXDOMAIN)` : 'Domain not intercepted'}
+                    {diagResult.block_test?.success ? `${diagResult.block_test.domain} (Blocked)` : 'Domain not intercepted'}
                   </p>
                 </div>
 
@@ -473,7 +488,7 @@ export default function DNSSettings({ user, settings: initial = {} }) {
           <div className="grid md:grid-cols-2 gap-3.5">
             {modules.map(m => {
               const Icon = m.icon
-              const isEnabled = (settings[m.key] ?? 'true') !== 'false'
+              const isEnabled = (settings[m.key] ?? DEFAULTS[m.key] ?? 'true') !== 'false'
               const modInfo = status?.modules_info
 
               let runtimeTelemetry = null
@@ -483,7 +498,7 @@ export default function DNSSettings({ user, settings: initial = {} }) {
                     <div className="mt-3 pt-2.5 border-t border-slate-800 flex items-center justify-between text-[10px]">
                       <span className="text-emerald-400 font-medium flex items-center gap-1.5">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                        Rust Engine Active ({modInfo.adblock_rules_count || 0} filter rules)
+                        Rust Engine Active ({modInfo.adblock_rules_count || 0} own rules + adlists)
                       </span>
                       <span className="text-slate-500 font-mono">adblock module</span>
                     </div>
@@ -572,7 +587,7 @@ export default function DNSSettings({ user, settings: initial = {} }) {
                 )
               }
 
-              const blockStats = modInfo?.counts?.[m.countKey] || { total: 0, '24h': 0 }
+              const blockStats = modInfo?.counts?.[m.countKey]  // none for switches that block nothing
 
               return (
                 <div 
@@ -598,12 +613,12 @@ export default function DNSSettings({ user, settings: initial = {} }) {
                               {isEnabled ? 'ENABLED' : 'DISABLED'}
                             </span>
 
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[9px] font-mono font-semibold rounded bg-rose-500/10 text-rose-400 border border-rose-500/20">
+                            {blockStats && <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[9px] font-mono font-semibold rounded bg-rose-500/10 text-rose-400 border border-rose-500/20">
                               <ShieldAlert size={9} />
                               {blockStats.total.toLocaleString()} blocked
-                            </span>
+                            </span>}
 
-                            {blockStats['24h'] > 0 && (
+                            {blockStats?.['24h'] > 0 && (
                               <span className="text-[9px] font-mono text-slate-400">
                                 (+{blockStats['24h'].toLocaleString()} 24h)
                               </span>
@@ -644,10 +659,14 @@ export default function DNSSettings({ user, settings: initial = {} }) {
 
           {isAdmin && (
             <div className="flex gap-3 mt-5 pt-4 border-t border-slate-800/80">
-              <button onClick={save} className="btn-primary">
+              <button onClick={save} disabled={saving || !modulesChanged} className="btn-primary disabled:opacity-50">
                 <Save size={14} />
                 {saved ? 'Saved!' : 'Save Module States'}
               </button>
+              {modulesChanged && <span className="self-center text-xs text-amber-300">Not saved yet</span>}
+              {Object.keys(errors).length > 0 && (
+                <span className="self-center text-xs text-red-400">{errors.form || 'Not saved. Check the marked fields below.'}</span>
+              )}
             </div>
           )}
         </div>
@@ -655,24 +674,27 @@ export default function DNSSettings({ user, settings: initial = {} }) {
         {/* ─── DNS CONFIGURATION FORM ─────────────────────────────────────────── */}
         <div className="card max-w-2xl">
           <h3 className="font-semibold text-white mb-4">Resolver & Service Configuration</h3>
+          <p className="text-xs text-slate-500 -mt-2 mb-4">
+            The main upstream resolver and the proxy&apos;s own address and port are set on the server, not here.
+          </p>
           <div className="space-y-4">
             {fields.map(f => (
               <div key={f.key}>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="label mb-0">{f.label}</label>
-                  {f.action && isAdmin && (
-                    <button 
-                      onClick={f.action.onClick}
-                      className="text-[10px] flex items-center gap-1 font-bold text-brand-400 hover:text-brand-300 transition-colors bg-brand-500/10 px-2 py-0.5 rounded"
-                    >
-                      <f.action.icon size={10} /> {f.action.label}
-                    </button>
-                  )}
+                  <label htmlFor={f.key} className="label mb-0">{f.label}</label>
                 </div>
-                <input className="input text-xs font-mono" placeholder={f.placeholder}
-                  value={settings[f.key] || ''}
-                  onChange={e => setSettings(s => ({...s, [f.key]: e.target.value}))}
-                  disabled={!isAdmin} />
+                {f.options ? (
+                  <select id={f.key} className="input text-xs" value={settings[f.key] || DEFAULTS[f.key]}
+                    onChange={e => setSettings(s => ({...s, [f.key]: e.target.value}))} disabled={!isAdmin}>
+                    {f.options.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
+                ) : (
+                  <input id={f.key} className="input text-xs font-mono" placeholder={f.placeholder}
+                    value={settings[f.key] || ''}
+                    onChange={e => setSettings(s => ({...s, [f.key]: e.target.value}))}
+                    disabled={!isAdmin} />
+                )}
+                {errors[f.key] && <p className="text-xs text-red-400 mt-1">{errors[f.key]}</p>}
                 <p className="text-xs text-slate-600 mt-1">{f.desc}</p>
               </div>
             ))}
@@ -680,7 +702,7 @@ export default function DNSSettings({ user, settings: initial = {} }) {
 
           {isAdmin && (
             <div className="flex gap-3 mt-6 pt-4 border-t border-slate-800">
-              <button onClick={save} className="btn-primary">
+              <button onClick={save} disabled={saving || !changedKeys.length} className="btn-primary disabled:opacity-50">
                 <Save size={14} />
                 {saved ? 'Saved!' : 'Save Settings'}
               </button>
@@ -691,9 +713,10 @@ export default function DNSSettings({ user, settings: initial = {} }) {
             </div>
           )}
 
+          {errors.form && <p className="text-sm text-red-400 mt-3">{errors.form}</p>}
           {saved && (
             <div className="flex items-center gap-2 text-green-400 text-sm mt-3 animate-fade-in">
-              <CheckCircle size={15} /> Settings saved. Reload proxy to apply.
+              <CheckCircle size={15} /> Settings saved. The DNS proxy picks them up within a few seconds.
             </div>
           )}
         </div>
